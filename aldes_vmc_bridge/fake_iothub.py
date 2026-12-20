@@ -48,7 +48,7 @@ HA_DISCOVERY_PREFIX = os.getenv("HA_DISCOVERY_PREFIX", "homeassistant")
 
 HOST = "0.0.0.0"
 PORT = 8883
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 
 def env_bool(name, default):
@@ -68,6 +68,7 @@ DIAGNOSTICS_ENABLED = env_bool("DIAGNOSTICS_ENABLED", True)
 DIAGNOSTICS_INTERVAL = int(os.getenv("DIAGNOSTICS_INTERVAL_SECONDS", "60"))
 if not 10 <= DIAGNOSTICS_INTERVAL <= 300:
     raise ValueError("Invalid diagnostics interval")
+LOG_MQTT_PUBLISH_FIELDS = env_bool("LOG_MQTT_PUBLISH_FIELDS", False)
 LOG_MQTT_PUBACK = env_bool("LOG_MQTT_PUBACK", False)
 SESSION_IDS = itertools.count(1)
 LOG_MQTT_PING = env_bool("LOG_MQTT_PING", True)
@@ -449,16 +450,28 @@ MEASUREMENT_FIELDS = frozenset({
 BOX_EVENTS_TOPIC = f"devices/{DEVICE_ID}/messages/events/"
 
 
-def is_measurement(topic, payload):
+LOG_FIELDS = frozenset(sensor[2] for sensor in SENSORS) | {"productid", "week_planning"}
+
+
+def inspect_publish(topic, payload):
     if topic != BOX_EVENTS_TOPIC:
-        return False
+        return False, "other_topic"
     try:
         data = json.loads(payload)
-    except (ValueError, UnicodeError):
-        return False
-    return isinstance(data, dict) and any(
-        key in data and data[key] is not None for key in MEASUREMENT_FIELDS
-    )
+    except (ValueError, RecursionError):
+        return False, "invalid_json"
+    if not isinstance(data, dict):
+        return False, "non_object"
+    measurement = any(data.get(key) is not None for key in MEASUREMENT_FIELDS)
+    if not LOG_MQTT_PUBLISH_FIELDS:
+        return measurement, ""
+    fields = sorted(LOG_FIELDS.intersection(data))
+    return measurement, (f"fields={','.join(fields) or '-'} other_fields={len(data)-len(fields)} "
+                         f"measurement={int(measurement)}")
+
+
+def is_measurement(topic, payload):
+    return inspect_publish(topic, payload)[0]
 
 
 class Session:
@@ -467,6 +480,8 @@ class Session:
         self.addr = addr
         self.sid = next(SESSION_IDS)
         self.last_rx = self.last_tx = None
+        self.publish_at = self.publish_id = self.publish_bytes = None
+        self.ack_result = self.ack_ms = None
         self.diag = bridge.diag if bridge else None
         self.started = self.progress = time.monotonic()
         self.connected_at = None
@@ -479,6 +494,16 @@ class Session:
         self.stop_reason = None
         self.stop_lock = threading.Lock()
         self.commands = queue.Queue(maxsize=MAX_PENDING_COMMANDS)
+
+    def close_summary(self, now):
+        def age(stamp):
+            return "-" if stamp is None else f"{now-stamp:.3f}"
+
+        return (f"session_duration_s={age(self.connected_at)} last_rx={self.last_rx} "
+                f"last_tx={self.last_tx} last_publish_age_s={age(self.publish_at)} "
+                f"last_publish_bytes={self.publish_bytes if self.publish_bytes is not None else '-'} "
+                f"last_publish_id={self.publish_id or '-'} last_puback={self.ack_result or '-'} "
+                f"last_puback_duration_ms={self.ack_ms or '-'}")
 
     def request_stop(self, reason):
         with self.stop_lock:
@@ -691,9 +716,13 @@ def handle_packet(sess, ptype, flags, payload):
         if qos:
             pkt_id, off = packet_id(payload, off)
         msg = payload[off:]
-        sess.mark_packet("PUBLISH", is_measurement(topic, msg))
+        measurement, detail = inspect_publish(topic, msg)
+        sess.mark_packet("PUBLISH", measurement)
+        sess.publish_at, sess.publish_id, sess.publish_bytes = sess.last_packet, pkt_id, len(msg)
+        sess.ack_result = sess.ack_ms = None
         log(f"[S{sess.sid}] RX PUBLISH qos={qos} bytes={len(msg)}"
-            + (f" id={pkt_id} dup={int(bool(flags & 8))}" if LOG_MQTT_PUBACK else ""))
+            + (f" id={pkt_id} dup={int(bool(flags & 8))}" if LOG_MQTT_PUBACK else "")
+            + (f" {detail}" if LOG_MQTT_PUBLISH_FIELDS else ""))
         if qos == 1:
             if LOG_MQTT_PUBACK:
                 log(f"[S{sess.sid}] TX PUBACK id={pkt_id}")
@@ -702,12 +731,16 @@ def handle_packet(sess, ptype, flags, payload):
                 sess.write(bytes([0x40, 0x02]) + struct.pack(">H", pkt_id))
             except Exception as exc:
                 if LOG_MQTT_PUBACK:
+                    sess.ack_result = "failed"
+                    sess.ack_ms = f"{(time.monotonic()-start)*1000:.2f}"
                     log(f"[S{sess.sid}] PUBACK id={pkt_id} failed={type(exc).__name__} "
-                        f"duration_ms={(time.monotonic()-start)*1000:.2f}")
+                        f"duration_ms={sess.ack_ms}")
                 raise
             if LOG_MQTT_PUBACK:
+                sess.ack_result = "write_ok"
+                sess.ack_ms = f"{(time.monotonic()-start)*1000:.2f}"
                 log(f"[S{sess.sid}] PUBACK id={pkt_id} write_ok "
-                    f"duration_ms={(time.monotonic()-start)*1000:.2f}")
+                    f"duration_ms={sess.ack_ms}")
         if bridge:
             bridge.publish(f"raw/{topic.replace('$', '_').replace('#', '_')}", msg, retain=True)
         return
@@ -770,10 +803,11 @@ def handle_client(tls_sock, addr):
     except Exception as exc:
         reason = f"unexpected_error: {type(exc).__name__}"
     finally:
+        ended = time.monotonic()
         sess.request_stop(reason)
         sess.close()
         if LOG_MQTT_PUBACK:
-            log(f"[S{sess.sid}] CLOSE last_rx={sess.last_rx} last_tx={sess.last_tx} reason={reason}")
+            log(f"[S{sess.sid}] CLOSE {sess.close_summary(ended)} reason={sess.stop_reason}")
         log(f"{addr} closed (client_id={sess.client_id}, reason={reason})")
 
 
@@ -891,6 +925,8 @@ def main():
         log(f"bridging captured PUBLISHes to mqtt://{UPSTREAM_HOST}:{UPSTREAM_PORT} prefix={PREFIX}")
         log(f"watchdog: keepalive={ENFORCE_KEEPALIVE} telemetry={TELEMETRY_WATCHDOG} "
             f"timeout={TELEMETRY_TIMEOUT_MINUTES}min log_ping={LOG_MQTT_PING}")
+        log(f"traces: log_mqtt_puback={LOG_MQTT_PUBACK} "
+            f"log_mqtt_publish_fields={LOG_MQTT_PUBLISH_FIELDS}")
         sock.settimeout(POLL_INTERVAL)
         while True:
             if bridge.diag:

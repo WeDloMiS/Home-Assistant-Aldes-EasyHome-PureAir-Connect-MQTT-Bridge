@@ -64,6 +64,7 @@ def main():
     bool_options = {
         "diagnostics_enabled": (True, "DIAGNOSTICS_ENABLED"),
         "log_mqtt_puback": (False, "LOG_MQTT_PUBACK"),
+        "log_mqtt_publish_fields": (False, "LOG_MQTT_PUBLISH_FIELDS"),
         "enforce_keepalive": (True, "ENFORCE_KEEPALIVE"),
         "telemetry_watchdog": (True, "TELEMETRY_WATCHDOG"),
         "log_mqtt_ping": (True, "LOG_MQTT_PING"),

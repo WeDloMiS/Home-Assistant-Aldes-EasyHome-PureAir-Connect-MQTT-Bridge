@@ -30,6 +30,7 @@ with mock.patch.dict(os.environ, {
     "DIAGNOSTICS_ENABLED": "true",
     "DIAGNOSTICS_INTERVAL_SECONDS": "60",
     "LOG_MQTT_PUBACK": "false",
+    "LOG_MQTT_PUBLISH_FIELDS": "false",
 }):
     spec = importlib.util.spec_from_file_location(
         "aldes_vmc_bridge.aldes_bridge_test", Path(__file__).parent / "aldes_vmc_bridge/fake_iothub.py"
@@ -160,6 +161,43 @@ class Sessions(unittest.TestCase):
             self.assertIn("PUBACK id=7 write_ok", logs)
             self.assertNotIn("synthetic-secret", logs)
 
+    def test_publish_ping_peer_closed(self):
+        diag = b.bridge.diag = b.diagnostics.Diagnostics(Path(TMP.name)/"peer.json", 60, b.VERSION, b.log)
+        with mock.patch.object(b, "LOG_MQTT_PUBACK", True):
+            client, worker = self.start()
+            self.publish(client, b'{"CO2":0}'.ljust(120))
+            self.ping(client)
+            client.shutdown(socket.SHUT_WR)
+            self.wait_closed(client, worker, "peer_closed")
+        logs = str(b.log.call_args_list)
+        self.assertIn("last_rx=PINGREQ last_tx=PINGRESP", logs)
+        self.assertIn("last_publish_bytes=120 last_publish_id=7 last_puback=write_ok", logs)
+        self.assertRegex(logs, r"last_puback_duration_ms=\d+\.\d{2}")
+        self.assertNotIn("fields=", logs)
+        self.assertEqual(diag.data["disconnect_reasons"]["connection_closed"], 1)
+        self.assertEqual(diag.data["history"], [])
+
+    def test_fields_without_ack_logs(self):
+        with mock.patch.object(b, "LOG_MQTT_PUBLISH_FIELDS", True):
+            client, worker = self.start(tls=True)
+            data = b'{"private-key":"hidden","productid":"hidden","CO2":null,"TmpCu":0}'
+            self.publish(client, data)
+            self.publish(client, b'{"CO2":null}')
+            self.publish(client, b'['*2000)
+            self.publish(client, b'[]')
+            self.publish(client, data, "unrelated")
+            self.ping(client)
+            client.sendall(packet(0xe0))
+            worker.join(2)
+        logs = str(b.log.call_args_list)
+        self.assertIn("fields=CO2,TmpCu,productid other_fields=1 measurement=1", logs)
+        self.assertIn("fields=CO2 other_fields=0 measurement=0", logs)
+        for marker in ("invalid_json", "non_object", "other_topic"):
+            self.assertIn(marker, logs)
+        for sensitive in ("private-key", "hidden", "TX PUBACK"):
+            self.assertNotIn(sensitive, logs)
+        b.bridge.publish.assert_any_call("raw/" + b.BOX_EVENTS_TOPIC, data, retain=True)
+
     def test_silent_client_keepalive_and_reconnect(self):
         client, worker = self.start(keepalive=1)
         self.wait_closed(client, worker, "keepalive_timeout")
@@ -238,6 +276,24 @@ class Sessions(unittest.TestCase):
 
 
 class Compatibility(unittest.TestCase):
+    def test_publish_fields_option(self):
+        from aldes_vmc_bridge import run
+        path = Path(TMP.name) / "options.json"
+        options = dict(device_mac="001122334455", mqtt_host="test")
+        with mock.patch.dict(os.environ), mock.patch.object(run, "OPTIONS_FILE", path), \
+                mock.patch.object(run.signal, "signal"), mock.patch.object(run.runpy, "run_path"), \
+                mock.patch("builtins.print"):
+            for value in (None, True, False):
+                if value is not None:
+                    options["log_mqtt_publish_fields"] = value
+                path.write_text(json.dumps(options))
+                run.main()
+                self.assertEqual(os.environ["LOG_MQTT_PUBLISH_FIELDS"], str(bool(value)).lower())
+            options["log_mqtt_publish_fields"] = "true"
+            path.write_text(json.dumps(options))
+            with self.assertRaises(SystemExit):
+                run.main()
+
     def test_measurement_classification(self):
         for payload in (b'{}', b'{"week_planning":" "}', b'{"CO2":null}', b'not-json'):
             self.assertFalse(b.is_measurement(b.BOX_EVENTS_TOPIC, payload))
@@ -370,6 +426,54 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(restored.data["reconnections"], 1)
         self.assertFalse(self.path.with_suffix(".tmp").exists())
 
+    def test_session_duration_and_reasons(self):
+        start = self.session.connected_at
+        self.session.request_stop("connection_reset")
+        with mock.patch.object(time, "monotonic", return_value=start+10759.573):
+            self.session.close()
+        self.diag.flush(self.bridge)
+        self.assertEqual(self.last("events")["session_duration_seconds"], 10759.573)
+        stats = self.last("statistics")
+        self.assertEqual(stats["last_session_duration_seconds"], 10759.573)
+        self.assertIsNone(stats["last_downtime_seconds"])
+        self.assertEqual(stats["disconnect_reasons"]["connection_reset"], 1)
+        self.assertEqual(self.load().data, self.diag.data)
+        self.connect()
+        self.connect()
+        self.diag.shutdown()
+        counts = self.diag.data["disconnect_reasons"]
+        self.assertEqual(counts["session_replaced"], 1)
+        self.assertEqual(counts["bridge_shutdown"], 1)
+        self.assertEqual(sum(counts.values()), 3)
+
+    def test_migrate_statistics_120(self):
+        old = dict(self.diag.data, disconnections=8, keepalive_timeouts=3,
+                   telemetry_timeouts=1, history=[time.time()], reconnections=6)
+        del old["disconnect_reasons"], old["last_session_duration_seconds"]
+        self.path.write_text(json.dumps(old))
+        migrated = self.load()
+        self.assertEqual({k: migrated.data[k] for k in old}, old)
+        self.assertIsNone(migrated.data["last_session_duration_seconds"])
+        counts = migrated.data["disconnect_reasons"]
+        self.assertEqual(counts["legacy"], 4)
+        self.assertEqual(counts["keepalive_timeout"], 3)
+        self.assertEqual(counts["telemetry_timeout"], 1)
+        migrated.broker_connected()
+        migrated.flush(self.bridge)
+        self.assertEqual(self.load().data, migrated.data)
+        counts["legacy"] = -1
+        self.path.write_text(json.dumps(migrated.data))
+        self.assertEqual(self.load().data["disconnections"], 0)
+
+    def test_qos_zero_clears_previous_ack(self):
+        topic = b.encode_string(b.BOX_EVENTS_TOPIC)
+        with mock.patch.object(b, "LOG_MQTT_PUBACK", True), mock.patch.object(b, "log"):
+            b.handle_packet(self.session, b.PUBLISH, 2, topic + b"\x00\x07{}")
+            b.handle_packet(self.session, b.PUBLISH, 0, topic)
+        summary = self.session.close_summary(self.session.publish_at + 15.704)
+        self.assertIn("last_publish_age_s=15.704 last_publish_bytes=0", summary)
+        self.assertIn("last_publish_id=- last_puback=- last_puback_duration_ms=-", summary)
+
     def test_window_expiry(self):
         now = time.time()
         self.diag.data["history"] = [now-86401, now-21601, now-1]
@@ -429,6 +533,7 @@ class DiagnosticsTests(unittest.TestCase):
                 b.handle_packet(self.session, b.PUBLISH, 10, topic + b"\x00\x07{}")
             self.assertIn("id=7 dup=1", str(log.call_args_list))
             self.assertIn("PUBACK id=7 failed=", str(log.call_args_list))
+            self.assertIn("last_puback=failed", self.session.close_summary(time.monotonic()))
 
 
 if __name__ == "__main__":

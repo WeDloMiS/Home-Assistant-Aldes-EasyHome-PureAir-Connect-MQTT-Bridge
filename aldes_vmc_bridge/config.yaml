@@ -1,5 +1,5 @@
 name: "Aldes VMC Local Bridge (WeDloMiS)"
-version: "1.2.0"
+version: "1.2.1"
 url: https://github.com/WeDloMiS/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge
 slug: aldes_vmc_bridge
 description: "Local MQTT/TLS bridge for Aldes EasyHome PureAir Connect with session watchdogs"
@@ -28,6 +28,7 @@ options:
   diagnostics_enabled: true
   diagnostics_interval_seconds: 60
   log_mqtt_puback: false
+  log_mqtt_publish_fields: false
 schema:
   device_mac: str
   device_suffix: str
@@ -45,3 +46,4 @@ schema:
   diagnostics_enabled: bool
   diagnostics_interval_seconds: int(10,300)
   log_mqtt_puback: bool
+  log_mqtt_publish_fields: bool

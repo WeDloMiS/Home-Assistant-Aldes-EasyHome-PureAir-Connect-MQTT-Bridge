@@ -56,7 +56,10 @@ def discover(client, prefix, discovery, device, interval, enabled):
             cfg.update(state_class="total_increasing")
         if field == "disconnections":
             cfg.update(json_attributes_topic=root + topic,
-                       json_attributes_template="{{ value_json.windows | to_json }}")
+                       json_attributes_template=(
+                           "{{ dict(value_json.windows, "
+                           "last_session_duration_seconds=value_json.get('last_session_duration_seconds'), "
+                           "disconnect_reasons=value_json.get('disconnect_reasons')) | to_json }}"))
         client.publish(path, json.dumps(cfg), qos=1, retain=True)
 
 
@@ -78,7 +81,8 @@ class Diagnostics:
         self.pending = set()
         self.data = {field: 0 if kind == "count" else None
                      for _, _, topic, field, kind in ENTITIES if topic in ("statistics", "telemetry")}
-        self.data.update(history=[], since=utc())
+        self.data.update(history=[], since=utc(), last_session_duration_seconds=None,
+                         disconnect_reasons=dict.fromkeys(sorted(REASONS | {"legacy"}), 0))
         try:
             saved = json.loads(path.read_text())
             self.validate(saved)
@@ -89,7 +93,16 @@ class Diagnostics:
             log("Diagnostics: unreadable statistics, starting new counters")
 
     def validate(self, saved):
-        if not isinstance(saved, dict) or saved.keys() != self.data.keys():
+        if not isinstance(saved, dict):
+            raise ValueError
+        # 1.2.0 only distinguished watchdog counts. Never infer earlier causes.
+        if saved.keys() == self.data.keys() - {"last_session_duration_seconds", "disconnect_reasons"}:
+            counts = self.data["disconnect_reasons"].copy()
+            counts["keepalive_timeout"] = saved["keepalive_timeouts"]
+            counts["telemetry_timeout"] = saved["telemetry_timeouts"]
+            counts["legacy"] = saved["disconnections"] - sum(counts.values())
+            saved.update(last_session_duration_seconds=None, disconnect_reasons=counts)
+        if saved.keys() != self.data.keys():
             raise ValueError
         for key, value in saved.items():
             if key == "history":
@@ -103,8 +116,16 @@ class Diagnostics:
                 if value is not None or key == "since":
                     if datetime.fromisoformat(value).tzinfo is None:
                         raise ValueError
-            elif key == "last_downtime_seconds":
-                if value is not None and (not math.isfinite(value) or value < 0):
+            elif key == "disconnect_reasons":
+                if (not isinstance(value, dict) or value.keys() != self.data[key].keys()
+                        or any(type(n) is not int or n < 0 for n in value.values())
+                        or sum(value.values()) != saved["disconnections"]
+                        or value["keepalive_timeout"] != saved["keepalive_timeouts"]
+                        or value["telemetry_timeout"] != saved["telemetry_timeouts"]):
+                    raise ValueError
+            elif key in ("last_downtime_seconds", "last_session_duration_seconds"):
+                if value is not None and (type(value) not in (int, float) or
+                                          not math.isfinite(value) or value < 0):
                     raise ValueError
             elif type(value) is not int or value < 0:
                 raise ValueError
@@ -168,15 +189,21 @@ class Diagnostics:
             if reason not in REASONS:
                 reason = "unknown"
             now = utc()
-            self.data.update(last_disconnect_at=now, last_disconnect_reason=reason)
-            self.data["disconnections"] += 1
             self.down_since = time.monotonic()
+            duration = round(self.down_since - session.connected_at, 3)
+            # Replace the nested mapping so an in-flight flush remains consistent.
+            counts = self.data["disconnect_reasons"].copy()
+            counts[reason] += 1
+            self.data.update(last_disconnect_at=now, last_disconnect_reason=reason,
+                             last_session_duration_seconds=duration, disconnect_reasons=counts)
+            self.data["disconnections"] += 1
             if reason in ("keepalive_timeout", "telemetry_timeout"):
                 self.data[reason + "s"] += 1
                 self.data["history"] = (self.data["history"] + [time.time()])[-1024:]
             self.session = dict(connected=False, connected_at=None, last_packet_at=None,
                                 keepalive_seconds=None)
-            self.events.append(dict(event="disconnected", at=now, reason=reason, session_id=session.sid))
+            self.events.append(dict(event="disconnected", at=now, reason=reason,
+                                    session_id=session.sid, session_duration_seconds=duration))
             self.dirty = True
             self.pending.update(("session", "statistics"))
 

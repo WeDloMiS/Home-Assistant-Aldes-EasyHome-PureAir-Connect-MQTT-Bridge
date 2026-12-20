@@ -2,9 +2,16 @@
 
 Application Home Assistant OS pour collecter localement les mesures d'une Aldes EasyHome PureAir Compact Connect équipée d'une AldesConnect Box, et piloter ses modes via MQTT.
 
-**Version 1.2.0** — diagnostics de connexion et de télémétrie, historique des coupures et traces PUBACK facultatives.
+**Version 1.2.1** — analyse des fermetures de session et des publications MQTT.
 
 Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point de terminaison MQTT/TLS Azure attendu par la Box et transmet les données à Mosquitto. La télémétrie de ce pont n'est pas relayée vers Azure ; cela ne garantit pas que la Box n'effectue aucune autre connexion Internet.
+
+## Nouveautés de la version 1.2.1
+
+- Trace facultative des champs connus des PUBLISH, sans leurs valeurs ni les noms de champs inconnus.
+- Résumé de fermeture enrichi avec le dernier PUBLISH et le résultat de son PUBACK, même si des pings ont suivi.
+- Durée de la dernière session terminée, distincte de la durée de coupure.
+- Compteurs persistants par motif de fermeture, accessibles avec la durée sur le capteur **Déconnexions**. Les 34 entités et les commandes restent identiques.
 
 ## Nouveautés de la version 1.2.0
 
@@ -21,7 +28,7 @@ Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point d
 - Gestion des délais TLS et des sessions concurrentes ; protection contre le rejeu de commandes retenues.
 - Journalisation des pings et des causes de fermeture sans identifiants d'authentification.
 - Compatibilité conservée avec les 18 entités MQTT Discovery de la version 1.0.1.
-- Récupérations automatiques observées sur matériel réel en 1.1.0. La version 1.2.0 reste à valider sur HAOS.
+- Récupérations automatiques observées sur matériel réel en 1.1.0.
 
 ## Installation HAOS
 
@@ -60,12 +67,19 @@ Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point d
 | `diagnostics_enabled` | true | Publier les diagnostics. Désactiver pour retirer leurs configurations Discovery et messages retenus à la connexion au broker. |
 | `diagnostics_interval_seconds` | 60 | Période du signal en secondes, de 10 à 300. Adapter les seuils de supervision en conséquence. |
 | `log_mqtt_puback` | false | Tracer temporairement les PUBACK, les identifiants de paquet, DUP, la durée des écritures et le dernier échange avant fermeture. |
+| `log_mqtt_publish_fields` | false | Ajouter aux traces RX les noms autorisés des champs présents et le nombre des autres champs. Indépendant de la trace PUBACK. |
+
+## Mise à jour depuis la version 1.2.0
+
+Sauvegarder l’application **avec ses données** avant la mise à jour. Conserver les options existantes et mettre à jour le pont seul. Vérifier la version, les deux lignes de découverte, le signal et une nouvelle mesure. Aucun changement de configuration Home Assistant requis.
+
+La migration conserve les totaux, les fenêtres et les dates. Elle reprend les deux compteurs de watchdog et regroupe les autres déconnexions antérieures dans `legacy`. La durée reste inconnue jusqu’à la première fermeture en 1.2.1. Pour revenir en 1.2.0, restaurer la sauvegarde complète. Le lecteur 1.2.0 rejette les nouveaux champs du fichier et réinitialiserait les compteurs.
 
 ## Mise à jour depuis la version 1.1.0
 
 1. Sauvegarder l'application et ses données. Conserver l'identité, le préfixe et les paramètres MQTT existants. Mettre à jour uniquement le pont.
 2. Vérifier la version, la connexion au broker et les deux lignes de découverte (18 entités historiques et 16 diagnostics). Attendre un signal frais puis une mesure. Vérifier les identifiants réellement créés dans Home Assistant.
-3. En cas de retour à la version précédente, désactiver d'abord les diagnostics en 1.2.0 et vérifier leur retrait avec le broker connecté avant de restaurer la sauvegarde. Un retour direct peut laisser des configurations retenues. Ne jamais interpréter des données historiques seules comme un état courant.
+3. En cas de retour à la version précédente, désactiver d'abord les diagnostics en 1.2.x et vérifier leur retrait avec le broker connecté avant de restaurer la sauvegarde. Un retour direct peut laisser des configurations retenues. Ne jamais interpréter des données historiques seules comme un état courant.
 
 ## Migration depuis la version 1.0.1 d'origine
 
@@ -85,6 +99,20 @@ Le second watchdog laisse 30 minutes par défaut à la Box pour envoyer des mesu
 
 En cas de panne Mosquitto, le pont retente sa connexion et republie la découverte après reconnexion. Les publications reçues pendant l'indisponibilité peuvent être perdues ; aucune ancienne commande n'est rejouée. La réception d'un PUBACK ne garantit ni l'application effective d'une commande par la VMC ni l'enregistrement de la télémétrie dans HA.
 
+### Examiner une fermeture
+
+Pour une observation temporaire, modifier uniquement ces options et redémarrer le pont.
+
+```yaml
+log_mqtt_ping: true
+log_mqtt_puback: true
+log_mqtt_publish_fields: true
+```
+
+Vérifier les options dans la ligne `traces` au démarrage. Sur le topic events de la Box, `fields` liste uniquement les clés des 13 capteurs, `productid` et `week_planning` présentes au premier niveau, même nulles. `other_fields` compte les autres clés. `measurement=1` indique au moins un champ de mesure reconnu non nul. Les autres cas portent les mentions `invalid_json`, `non_object` ou `other_topic`. La publication brute reste inchangée. Les journaux peuvent contenir des identifiants réseau, à masquer avant partage.
+
+Avec `log_mqtt_puback`, rapprocher les lignes RX, TX et CLOSE par session puis par identifiant de paquet. CLOSE indique la durée de session et l’âge du dernier PUBLISH en secondes, sa taille en octets, son identifiant et le résultat de l’écriture de son PUBACK en millisecondes. Un tiret indique une donnée absente, notamment pour le PUBACK en QoS 0. Les derniers types RX/TX peuvent être un ping et sa réponse. `write_ok` ne prouve pas la réception distante. `peer_closed` indique une fin de lecture, sans en établir la cause. Après observation, remettre les deux traces facultatives à `false`.
+
 ### Contrat des diagnostics
 
 Sous `<topic_prefix>/diagnostics/`, les messages JSON utilisent `schema_version: 1`. Les dates sont en UTC ISO 8601. Une date ou une durée inconnue vaut `null`. Seul `availability` est en texte brut.
@@ -95,14 +123,16 @@ Sous `<topic_prefix>/diagnostics/`, les messages JSON utilisent `schema_version:
 | `heartbeat` | Non | `at`, `online`, `version`. Le signal dépend de la boucle d'écoute et de la progression du worker actif. |
 | `session` | Non | `connected`, `connected_at`, `last_packet_at`, `keepalive_seconds`. En session, aussi `session_id`, `last_packet_type` et `keepalive_timeout_seconds` (null si inactif). |
 | `telemetry` | Oui | `last_telemetry_at`, date de réception par le pont d'une publication avec au moins un champ de mesure reconnu non nul. |
-| `statistics` | Oui | `disconnections`, `reconnections`, `keepalive_timeouts`, `telemetry_timeouts`, `broker_reconnections`, `last_disconnect_at`, `last_disconnect_reason`, `last_reconnect_at`, `last_downtime_seconds`, `windows`. |
-| `events` | Non | `event` (connected, disconnected, reconnected), `at`, `session_id` local au processus et `reason` à la fermeture. Flux indicatif, sans garantie de livraison. |
+| `statistics` | Oui | `disconnections`, `reconnections`, `keepalive_timeouts`, `telemetry_timeouts`, `broker_reconnections`, `last_disconnect_at`, `last_disconnect_reason`, `last_reconnect_at`, `last_downtime_seconds`, `windows`, `last_session_duration_seconds`, `disconnect_reasons`. |
+| `events` | Non | `event` (connected, disconnected, reconnected), `at`, `session_id` local au processus et, à la fermeture, `reason` et `session_duration_seconds`. Flux indicatif, sans garantie de livraison. |
 
 Les deux capteurs binaires indiquent la présence du pont et la session Box. Les 14 capteurs donnent six dates, deux durées en secondes, le dernier motif et cinq compteurs. Les états de session et du signal expirent après trois périodes et sont republiés après reconnexion ou réception du statut HA `online`. Un pont hors ligne rend ces entités indisponibles. Le signal courant doit être vérifié même si le broker rejoue `online`. Une panne complète du broker nécessite une vérification indépendante.
 
 La télémétrie reste datée même après redémarrage. Un message partiel peut la renouveler sans actualiser toutes les sondes. La réception par Home Assistant doit être contrôlée séparément. Un PUBACK écrit avec succès confirme uniquement l'écriture locale.
 
 Les compteurs et dates historiques sont sauvegardés dans `/data/diagnostics.json`. Les compteurs repartent de zéro si le fichier est absent ou invalide. Les premières connexions après démarrage sont exclues des reprises. Les fermetures incluent les remplacements de session et arrêts propres. La durée de coupure mesure le délai entre la fermeture et la reconnexion dans le même processus, hors silence préalable. Une coupure brutale peut perdre les derniers événements.
+
+Depuis la 1.2.1, le capteur **Déconnexions** expose aussi `last_session_duration_seconds` (du CONNECT accepté à la fermeture, précision milliseconde) et `disconnect_reasons` (totaux cumulés par motif normalisé). La somme des motifs, y compris `legacy`, donne le nombre de déconnexions. Une fin de lecture `peer_closed` correspond à `connection_closed`, distinct de `client_disconnect` (paquet DISCONNECT), `connection_reset`, `bridge_shutdown` et des deux watchdogs. Un ancien message retenu peut donner deux attributs nuls.
 
 Les attributs du compteur de déconnexions exposent `windows.watchdogs_6h`, `windows.watchdogs_24h` et `windows.since` sous les noms `watchdogs_6h`, `watchdogs_24h` et `since`. Ces fenêtres glissantes comptent uniquement les fermetures pour silence MQTT ou absence de télémétrie, sur les 1 024 dernières fermetures de ce type. Vérifier la durée d'observation avant d'interpréter un zéro.
 
