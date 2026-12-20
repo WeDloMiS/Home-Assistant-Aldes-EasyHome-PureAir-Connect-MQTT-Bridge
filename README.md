@@ -2,9 +2,16 @@
 
 Application Home Assistant OS pour collecter localement les mesures d'une Aldes EasyHome PureAir Compact Connect équipée d'une AldesConnect Box, et piloter ses modes via MQTT.
 
-**Version 1.1.0** — fiabilisation des sessions MQTT/TLS et reconnexion en cas de silence prolongé, sans redémarrage de la VMC ni de Home Assistant.
+**Version 1.2.0** — diagnostics de connexion et de télémétrie, historique des coupures et traces PUBACK facultatives.
 
 Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point de terminaison MQTT/TLS Azure attendu par la Box et transmet les données à Mosquitto. La télémétrie de ce pont n'est pas relayée vers Azure ; cela ne garantit pas que la Box n'effectue aucune autre connexion Internet.
+
+## Nouveautés de la version 1.2.0
+
+- 16 diagnostics MQTT Discovery supplémentaires sur le périphérique existant (34 entités au total). Les 18 entités historiques, leurs identifiants, les commandes et les publications brutes restent inchangés.
+- Signal périodique du pont, testament MQTT, état de la session Box, dates du dernier paquet et de la dernière télémétrie.
+- Statistiques persistantes de déconnexion et de reprise, compteurs de fermetures par watchdog sur 6 h et 24 h.
+- Traces optionnelles des acquittements QoS 1 sans aperçu du contenu des publications. La cause des silences intermittents reste à déterminer.
 
 ## Nouveautés de la version 1.1.0
 
@@ -14,7 +21,7 @@ Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point d
 - Gestion des délais TLS et des sessions concurrentes ; protection contre le rejeu de commandes retenues.
 - Journalisation des pings et des causes de fermeture sans identifiants d'authentification.
 - Compatibilité conservée avec les 18 entités MQTT Discovery de la version 1.0.1.
-- 15 tests automatisés hors ligne. La validation sur la Box physique et HAOS reste à effectuer.
+- Récupérations automatiques observées sur matériel réel en 1.1.0. La version 1.2.0 reste à valider sur HAOS.
 
 ## Installation HAOS
 
@@ -50,6 +57,15 @@ Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point d
 | `telemetry_watchdog` | true | Fermer une session qui ne produit plus de mesures, même si les pings continuent. |
 | `telemetry_timeout_minutes` | 30 | Délai de silence des mesures (15 à 1440 minutes). |
 | `log_mqtt_ping` | true | Journaliser les pings MQTT ; désactivable pour alléger le journal. |
+| `diagnostics_enabled` | true | Publier les diagnostics. Désactiver pour retirer leurs configurations Discovery et messages retenus à la connexion au broker. |
+| `diagnostics_interval_seconds` | 60 | Période du signal en secondes, de 10 à 300. Adapter les seuils de supervision en conséquence. |
+| `log_mqtt_puback` | false | Tracer temporairement les PUBACK, les identifiants de paquet, DUP, la durée des écritures et le dernier échange avant fermeture. |
+
+## Mise à jour depuis la version 1.1.0
+
+1. Sauvegarder l'application et ses données. Conserver l'identité, le préfixe et les paramètres MQTT existants. Mettre à jour uniquement le pont.
+2. Vérifier la version, la connexion au broker et les deux lignes de découverte (18 entités historiques et 16 diagnostics). Attendre un signal frais puis une mesure. Vérifier les identifiants réellement créés dans Home Assistant.
+3. En cas de retour à la version précédente, désactiver d'abord les diagnostics en 1.2.0 et vérifier leur retrait avec le broker connecté avant de restaurer la sauvegarde. Un retour direct peut laisser des configurations retenues. Ne jamais interpréter des données historiques seules comme un état courant.
 
 ## Migration depuis la version 1.0.1 d'origine
 
@@ -68,6 +84,27 @@ Le keepalive MQTT est distinct de la publication des mesures. Une Box annonçant
 Le second watchdog laisse 30 minutes par défaut à la Box pour envoyer des mesures. Les messages JSON sans champ de mesure ne remettent pas ce délai à zéro. Après fermeture, la Box doit se reconnecter normalement ; le pont ne redémarre jamais matériellement la Box. Les journaux indiquent notamment `reason=keepalive_timeout`, `reason=telemetry_timeout` et `reason=superseded_session`.
 
 En cas de panne Mosquitto, le pont retente sa connexion et republie la découverte après reconnexion. Les publications reçues pendant l'indisponibilité peuvent être perdues ; aucune ancienne commande n'est rejouée. La réception d'un PUBACK ne garantit ni l'application effective d'une commande par la VMC ni l'enregistrement de la télémétrie dans HA.
+
+### Contrat des diagnostics
+
+Sous `<topic_prefix>/diagnostics/`, les messages JSON utilisent `schema_version: 1`. Les dates sont en UTC ISO 8601. Une date ou une durée inconnue vaut `null`. Seul `availability` est en texte brut.
+
+| Topic | Retenu | Champs et interprétation |
+| --- | --- | --- |
+| `availability` | Oui | `online` lors du signal, `offline` à l'arrêt ou par testament MQTT après détection de rupture. |
+| `heartbeat` | Non | `at`, `online`, `version`. Le signal dépend de la boucle d'écoute et de la progression du worker actif. |
+| `session` | Non | `connected`, `connected_at`, `last_packet_at`, `keepalive_seconds`. En session, aussi `session_id`, `last_packet_type` et `keepalive_timeout_seconds` (null si inactif). |
+| `telemetry` | Oui | `last_telemetry_at`, date de réception par le pont d'une publication avec au moins un champ de mesure reconnu non nul. |
+| `statistics` | Oui | `disconnections`, `reconnections`, `keepalive_timeouts`, `telemetry_timeouts`, `broker_reconnections`, `last_disconnect_at`, `last_disconnect_reason`, `last_reconnect_at`, `last_downtime_seconds`, `windows`. |
+| `events` | Non | `event` (connected, disconnected, reconnected), `at`, `session_id` local au processus et `reason` à la fermeture. Flux indicatif, sans garantie de livraison. |
+
+Les deux capteurs binaires indiquent la présence du pont et la session Box. Les 14 capteurs donnent six dates, deux durées en secondes, le dernier motif et cinq compteurs. Les états de session et du signal expirent après trois périodes et sont republiés après reconnexion ou réception du statut HA `online`. Un pont hors ligne rend ces entités indisponibles. Le signal courant doit être vérifié même si le broker rejoue `online`. Une panne complète du broker nécessite une vérification indépendante.
+
+La télémétrie reste datée même après redémarrage. Un message partiel peut la renouveler sans actualiser toutes les sondes. La réception par Home Assistant doit être contrôlée séparément. Un PUBACK écrit avec succès confirme uniquement l'écriture locale.
+
+Les compteurs et dates historiques sont sauvegardés dans `/data/diagnostics.json`. Les compteurs repartent de zéro si le fichier est absent ou invalide. Les premières connexions après démarrage sont exclues des reprises. Les fermetures incluent les remplacements de session et arrêts propres. La durée de coupure mesure le délai entre la fermeture et la reconnexion dans le même processus, hors silence préalable. Une coupure brutale peut perdre les derniers événements.
+
+Les attributs du compteur de déconnexions exposent `windows.watchdogs_6h`, `windows.watchdogs_24h` et `windows.since` sous les noms `watchdogs_6h`, `watchdogs_24h` et `since`. Ces fenêtres glissantes comptent uniquement les fermetures pour silence MQTT ou absence de télémétrie, sur les 1 024 dernières fermetures de ce type. Vérifier la durée d'observation avant d'interpréter un zéro.
 
 ## Développement
 

@@ -27,9 +27,12 @@ with mock.patch.dict(os.environ, {
     "TELEMETRY_WATCHDOG": "true",
     "TELEMETRY_TIMEOUT_MINUTES": "30",
     "LOG_MQTT_PING": "true",
+    "DIAGNOSTICS_ENABLED": "true",
+    "DIAGNOSTICS_INTERVAL_SECONDS": "60",
+    "LOG_MQTT_PUBACK": "false",
 }):
     spec = importlib.util.spec_from_file_location(
-        "aldes_bridge_test", Path(__file__).parent / "aldes_vmc_bridge/fake_iothub.py"
+        "aldes_vmc_bridge.aldes_bridge_test", Path(__file__).parent / "aldes_vmc_bridge/fake_iothub.py"
     )
     b = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(b)
@@ -131,6 +134,31 @@ class Sessions(unittest.TestCase):
         b.bridge.publish.assert_any_call("raw/" + b.BOX_EVENTS_TOPIC, raw, retain=True)
         self.assertNotIn("synthetic-secret", str(b.log.call_args_list))
         self.assertNotIn("test-user", str(b.log.call_args_list))
+
+    def test_tls_diagnostics_and_puback(self):
+        diag = b.bridge.diag = b.diagnostics.Diagnostics(Path(TMP.name)/"tls.json", 60, b.VERSION, b.log)
+        with mock.patch.object(b, "LOG_MQTT_PUBACK", True):
+            client, worker = self.start(tls=True)
+            self.ping(client)
+            self.assertIsNone(diag.data["last_telemetry_at"])
+            self.publish(client, b'{"TmpCu":203,"private":"synthetic-secret"}')
+            stamp = diag.data["last_telemetry_at"]
+            self.assertIsNotNone(stamp)
+            self.publish(client, b'{"CO2":null}')
+            self.ping(client)
+            self.assertEqual(stamp, diag.data["last_telemetry_at"])
+            self.assertEqual(diag.session["last_packet_type"], "PINGREQ")
+            client.sendall(packet(0xe0))
+            # DISCONNECT has no reply. A TCP FIN without TLS close_notify
+            # can surface as BrokenPipeError on a subsequent OpenSSL read.
+            worker.join(2)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(diag.session["connected"])
+            self.assertIn("reason=client_disconnect", str(b.log.call_args_list))
+            self.assertEqual(diag.data["last_disconnect_reason"], "client_disconnect")
+            logs = str(b.log.call_args_list)
+            self.assertIn("PUBACK id=7 write_ok", logs)
+            self.assertNotIn("synthetic-secret", logs)
 
     def test_silent_client_keepalive_and_reconnect(self):
         client, worker = self.start(keepalive=1)
@@ -256,8 +284,151 @@ class Compatibility(unittest.TestCase):
             upstream._on_connect(client, None, {}, 5)
             client.subscribe.assert_not_called()
             upstream._on_connect(client, None, {}, 0)
-            client.subscribe.assert_called_once_with(f"{b.PREFIX}/cmd/#")
+            client.subscribe.assert_any_call(f"{b.PREFIX}/cmd/#")
+            client.will_set.assert_called_once_with("aldes/vmc/diagnostics/availability",
+                                                    "offline", qos=1, retain=True)
+            client.subscribe.assert_any_call("homeassistant/status")
+            upstream.diag.next_tick = 99999
+            upstream._on_message(client, None, types.SimpleNamespace(
+                topic="homeassistant/status", payload=b"online", retain=False))
+            self.assertEqual(upstream.diag.next_tick, 0)
+            self.assertEqual(cb.call_count, 1)
+            client.is_connected.return_value = True
             upstream.close()
+            client.publish.assert_any_call("aldes/vmc/diagnostics/availability", "offline",
+                                           qos=1, retain=True)
+            with mock.patch.object(b, "DIAGNOSTICS_ENABLED", False):
+                disabled = b.UpstreamBridge()
+                self.assertIsNone(disabled.diag)
+                disabled.close()
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "diagnostics.json"
+        self.bridge = mock.Mock()
+        self.diag = self.bridge.diag = self.load()
+        patch = mock.patch.object(b, "bridge", self.bridge)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.session = self.connect()
+
+    def load(self):
+        return b.diagnostics.Diagnostics(self.path, 60, b.VERSION, mock.Mock())
+
+    def connect(self):
+        session = b.Session(mock.Mock(), "test")
+        session.register(b.DEVICE_ID, 180)
+        self.addCleanup(session.close)
+        return session
+
+    def last(self, topic):
+        calls = self.bridge.publish.call_args_list
+        return json.loads([c.args[1] for c in calls if c.args[0] == "diagnostics/" + topic][-1])
+
+    def test_discovery_and_cleanup(self):
+        client = mock.Mock()
+        args = (client, b.PREFIX, b.HA_DISCO_PREFIX, b.DEVICE_BLOCK, 60)
+        b.diagnostics.discover(*args, True)
+        calls = client.publish.call_args_list
+        self.assertEqual(len(calls), 16)
+        self.assertEqual(sum("/binary_sensor/" in c.args[0] for c in calls), 2)
+        configs = [json.loads(c.args[1]) for c in calls]
+        self.assertEqual(len({c["unique_id"] for c in configs}), 16)
+        self.assertTrue(all(c["device"] == b.DEVICE_BLOCK and c["entity_category"] == "diagnostic"
+                            for c in configs))
+        client.reset_mock()
+        b.diagnostics.discover(*args, False)
+        self.assertEqual([c.args[0] for c in calls], [c.args[0] for c in client.publish.call_args_list])
+        self.assertTrue(all(c.args[1] == "" and c.kwargs["retain"] for c in client.publish.call_args_list))
+
+    def test_replacement_ignores_late_packets_and_close(self):
+        new = self.connect()
+        self.session.mark_packet("PUBLISH", True)
+        self.session.close()
+        self.assertIs(self.diag.owner, new)
+        self.assertIsNone(self.diag.data["last_telemetry_at"])
+        self.assertEqual(self.diag.data["disconnections"], 1)
+        self.assertEqual(self.diag.data["reconnections"], 1)
+        self.assertEqual(self.diag.data["last_disconnect_reason"], "session_replaced")
+
+    def test_watchdogs_and_restart(self):
+        self.session.mark_packet("PUBLISH", True)
+        self.session.request_stop("keepalive_timeout")
+        self.session.close()
+        new = self.connect()
+        new.request_stop("telemetry_timeout")
+        new.close()
+        self.diag.flush(self.bridge)
+        restored = self.load()
+        self.assertEqual(restored.data, self.diag.data)
+        self.assertFalse(restored.session["connected"])
+        self.assertEqual(restored.data["keepalive_timeouts"], 1)
+        self.assertEqual(restored.data["telemetry_timeouts"], 1)
+        self.assertEqual(restored.data["reconnections"], 1)
+        self.assertFalse(self.path.with_suffix(".tmp").exists())
+
+    def test_window_expiry(self):
+        now = time.time()
+        self.diag.data["history"] = [now-86401, now-21601, now-1]
+        self.diag.flush(self.bridge)
+        windows = self.last("statistics")["windows"]
+        self.assertEqual(windows["watchdogs_6h"], 1)
+        self.assertEqual(windows["watchdogs_24h"], 2)
+
+    def test_corrupt_file_and_write_failure(self):
+        for raw in ("{", "[]", json.dumps(dict(self.diag.data, history=["broken"]))):
+            self.path.write_text(raw)
+            self.assertEqual(self.load().data["disconnections"], 0)
+        self.diag.broker_connected()
+        with mock.patch.object(os, "replace", side_effect=OSError):
+            self.diag.flush(self.bridge)
+        self.assertTrue(self.last("session")["connected"])
+        self.diag.shutdown()
+        self.diag.flush(self.bridge)
+        self.assertEqual(self.load().data["last_disconnect_reason"], "bridge_shutdown")
+
+    def test_reconnect_no_live_event_replay(self):
+        self.diag.broker_connected()
+        self.bridge.client.is_connected.return_value = False
+        self.diag.flush(self.bridge)
+        self.bridge.publish.assert_not_called()
+        self.diag.broker_connected()
+        self.bridge.client.is_connected.return_value = True
+        self.diag.flush(self.bridge)
+        self.assertEqual(self.last("statistics")["broker_reconnections"], 1)
+        topics = {c.args[0].split("/")[-1]: c.kwargs["retain"]
+                  for c in self.bridge.publish.call_args_list}
+        self.assertEqual(topics, dict(availability=True, session=False, heartbeat=False,
+                                      statistics=True, telemetry=True))
+
+    def test_blocked_worker_no_heartbeat(self):
+        self.session.progress -= 31
+        self.diag.flush(self.bridge)
+        self.assertFalse(any(c.args[0].endswith(("heartbeat", "session"))
+                             for c in self.bridge.publish.call_args_list))
+
+    def test_failed_connack_keeps_active_session(self):
+        failed = b.Session(mock.Mock(), "test")
+        failed.sock.sendall.side_effect = socket.timeout
+        with self.assertRaises(b.SessionClosed):
+            b.handle_connect(failed, 0, connect_packet()[2:])
+        failed.close()
+        self.assertIs(self.diag.owner, self.session)
+        self.assertEqual(self.diag.data["disconnections"], 0)
+
+    def test_puback_error_and_qos_zero(self):
+        topic = b.encode_string(b.BOX_EVENTS_TOPIC)
+        with mock.patch.object(b, "LOG_MQTT_PUBACK", True), mock.patch.object(b, "log") as log:
+            b.handle_packet(self.session, b.PUBLISH, 0, topic + b"{}")
+            self.session.sock.sendall.assert_not_called()
+            self.session.sock.sendall.side_effect = socket.timeout
+            with self.assertRaises(b.SessionClosed):
+                b.handle_packet(self.session, b.PUBLISH, 10, topic + b"\x00\x07{}")
+            self.assertIn("id=7 dup=1", str(log.call_args_list))
+            self.assertIn("PUBACK id=7 failed=", str(log.call_args_list))
 
 
 if __name__ == "__main__":

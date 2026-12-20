@@ -4,6 +4,7 @@ The device speaks MQTT 3.1.1 over TLS to this bridge; Mosquitto remains
 the upstream broker. This is a deliberately limited compatibility endpoint,
 not a general-purpose MQTT broker or Azure authentication service.
 """
+import itertools
 import json
 import os
 import queue
@@ -16,6 +17,11 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+if __package__:
+    from . import diagnostics
+else:
+    import diagnostics
 
 CERT_DIR = Path(os.getenv("CERT_DIR", "/data"))
 CERT_DIR.mkdir(parents=True, exist_ok=True)
@@ -42,7 +48,7 @@ HA_DISCOVERY_PREFIX = os.getenv("HA_DISCOVERY_PREFIX", "homeassistant")
 
 HOST = "0.0.0.0"
 PORT = 8883
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 
 def env_bool(name, default):
@@ -58,6 +64,12 @@ def env_bool(name, default):
 
 ENFORCE_KEEPALIVE = env_bool("ENFORCE_KEEPALIVE", True)
 TELEMETRY_WATCHDOG = env_bool("TELEMETRY_WATCHDOG", True)
+DIAGNOSTICS_ENABLED = env_bool("DIAGNOSTICS_ENABLED", True)
+DIAGNOSTICS_INTERVAL = int(os.getenv("DIAGNOSTICS_INTERVAL_SECONDS", "60"))
+if not 10 <= DIAGNOSTICS_INTERVAL <= 300:
+    raise ValueError("Invalid diagnostics interval")
+LOG_MQTT_PUBACK = env_bool("LOG_MQTT_PUBACK", False)
+SESSION_IDS = itertools.count(1)
 LOG_MQTT_PING = env_bool("LOG_MQTT_PING", True)
 TELEMETRY_TIMEOUT_MINUTES = int(os.getenv("TELEMETRY_TIMEOUT_MINUTES", "30"))
 if not 15 <= TELEMETRY_TIMEOUT_MINUTES <= 1440:
@@ -87,7 +99,7 @@ except Exception:
 
 
 def log(msg):
-    line = f"[{datetime.now().isoformat(timespec='seconds')}] {msg}"
+    line = f"[{datetime.now().isoformat(timespec='milliseconds')}] {msg}"
     with _log_lock:
         print(line, flush=True)
         if _log_fp:
@@ -227,6 +239,11 @@ class UpstreamBridge:
     def __init__(self):
         import paho.mqtt.client as mqtt
         self.client = mqtt.Client(client_id="aldes-mitm-bridge", clean_session=True)
+        self.diag = None
+        if DIAGNOSTICS_ENABLED:
+            self.diag = diagnostics.Diagnostics(CERT_DIR / "diagnostics.json",
+                                                DIAGNOSTICS_INTERVAL, VERSION, log)
+            self.client.will_set(f"{PREFIX}/diagnostics/availability", "offline", qos=1, retain=True)
         if UPSTREAM_USER:
             self.client.username_pw_set(UPSTREAM_USER, UPSTREAM_PASS)
         self.client.on_connect = self._on_connect
@@ -249,11 +266,24 @@ class UpstreamBridge:
             return
         client.subscribe(f"{PREFIX}/cmd/#")
         publish_ha_discovery(client)
+        diagnostics.discover(client, PREFIX, HA_DISCO_PREFIX, DEVICE_BLOCK,
+                             DIAGNOSTICS_INTERVAL, bool(self.diag))
+        if self.diag:
+            log(f"HA discovery: {len(diagnostics.ENTITIES)} additional diagnostics")
+            client.subscribe(f"{HA_DISCO_PREFIX}/status")
+            self.diag.broker_connected()
+        else:
+            for topic in ("availability", "statistics", "telemetry"):
+                client.publish(f"{PREFIX}/diagnostics/{topic}", "", qos=1, retain=True)
 
     def _on_disconnect(self, client, userdata, rc):
         log(f"upstream MQTT disconnected rc={rc}")
 
     def _on_message(self, client, userdata, msg):
+        if msg.topic == f"{HA_DISCO_PREFIX}/status":
+            if self.diag and msg.payload == b"online":
+                self.diag.refresh()
+            return
         # Never replay a command retained on Mosquitto during a reconnect.
         if msg.retain:
             log("upstream retained command ignored")
@@ -280,6 +310,16 @@ class UpstreamBridge:
             return False
 
     def close(self):
+        if self.diag:
+            self.diag.shutdown()
+            self.diag.flush(self)
+            if self.client.is_connected():
+                info = self.client.publish(f"{PREFIX}/diagnostics/availability", "offline",
+                                           qos=1, retain=True)
+                try:
+                    info.wait_for_publish(timeout=2)
+                except (RuntimeError, ValueError):
+                    log("Diagnostics: offline publication not confirmed")
         self.client.disconnect()
         self.client.loop_stop()
 
@@ -425,7 +465,10 @@ class Session:
     def __init__(self, sock, addr):
         self.sock = sock
         self.addr = addr
-        self.started = time.monotonic()
+        self.sid = next(SESSION_IDS)
+        self.last_rx = self.last_tx = None
+        self.diag = bridge.diag if bridge else None
+        self.started = self.progress = time.monotonic()
         self.connected_at = None
         self.last_packet = None
         self.last_telemetry = None
@@ -444,6 +487,7 @@ class Session:
                 self.stop_event.set()
 
     def check_deadlines(self, frame_deadline=None):
+        self.progress = time.monotonic()
         if self.stop_event.is_set():
             raise SessionClosed(self.stop_reason)
         now = time.monotonic()
@@ -490,13 +534,20 @@ class Session:
         self.sock.settimeout(SEND_TIMEOUT)
         try:
             self.sock.sendall(packet)
+            self.last_tx = {2: "CONNACK", 3: "PUBLISH", 4: "PUBACK", 9: "SUBACK",
+                            13: "PINGRESP"}.get(packet[0] >> 4)
         except socket.timeout as exc:
             raise SessionClosed("send_timeout") from exc
         finally:
             self.sock.settimeout(POLL_INTERVAL)
 
-    def mark_packet(self):
+    def mark_packet(self, kind, measurement=False):
         self.last_packet = time.monotonic()
+        self.last_rx = kind
+        if measurement:
+            self.last_telemetry = self.last_packet
+        if self.diag:
+            self.diag.packet(self, kind, measurement)
 
     def queue_command(self, topic, payload, qos):
         if self.stop_event.is_set():
@@ -538,9 +589,13 @@ class Session:
         self.client_id = cid
         self.connected_at = self.last_packet = time.monotonic()
         self.keepalive = keepalive
+        self.keepalive_limit = keepalive * 1.5 if ENFORCE_KEEPALIVE and keepalive else None
+        self.last_rx = "CONNECT"
         with sessions_lock:
             old = sessions.get(cid)
             sessions[cid] = self
+            if self.diag:
+                self.diag.connected(self)
         if old is not None and old is not self:
             old.request_stop("superseded_session")
 
@@ -548,6 +603,8 @@ class Session:
         with sessions_lock:
             if sessions.get(self.client_id) is self:
                 del sessions[self.client_id]
+                if self.diag:
+                    self.diag.closed(self, self.stop_reason or "unknown")
 
     def close(self):
         self.request_stop("closed")
@@ -608,10 +665,10 @@ def handle_connect(sess, flags, payload):
     if cid != DEVICE_ID:
         sess.write(bytes([0x20, 0x02, 0x00, 0x02]))
         raise SessionClosed("unexpected_client_id")
-    sess.register(cid, keepalive)
     sess.write(bytes([0x20, 0x02, 0x00, 0x00]))
+    sess.register(cid, keepalive)
     limit = keepalive * 1.5 if ENFORCE_KEEPALIVE and keepalive else "disabled"
-    log(f"{sess.addr} CONNECT proto=MQTT level=4 keepalive={keepalive} "
+    log(f"[S{sess.sid}] {sess.addr} CONNECT proto=MQTT level=4 keepalive={keepalive} "
         f"client_id={cid} timeout={limit}")
     if bridge:
         bridge.publish("_meta/connect", cid)
@@ -634,15 +691,23 @@ def handle_packet(sess, ptype, flags, payload):
         if qos:
             pkt_id, off = packet_id(payload, off)
         msg = payload[off:]
-        sess.mark_packet()
-        if is_measurement(topic, msg):
-            sess.last_telemetry = sess.last_packet
-        log(f"{sess.addr} PUBLISH qos={qos} topic={topic} ({len(msg)}b)")
-        # Never log authentication fields; telemetry previews remain local.
-        preview = msg[:300]
-        log(f"{sess.addr}   payload = {preview!r}{'...' if len(msg) > 300 else ''}")
+        sess.mark_packet("PUBLISH", is_measurement(topic, msg))
+        log(f"[S{sess.sid}] RX PUBLISH qos={qos} bytes={len(msg)}"
+            + (f" id={pkt_id} dup={int(bool(flags & 8))}" if LOG_MQTT_PUBACK else ""))
         if qos == 1:
-            sess.write(bytes([0x40, 0x02]) + struct.pack(">H", pkt_id))
+            if LOG_MQTT_PUBACK:
+                log(f"[S{sess.sid}] TX PUBACK id={pkt_id}")
+                start = time.monotonic()
+            try:
+                sess.write(bytes([0x40, 0x02]) + struct.pack(">H", pkt_id))
+            except Exception as exc:
+                if LOG_MQTT_PUBACK:
+                    log(f"[S{sess.sid}] PUBACK id={pkt_id} failed={type(exc).__name__} "
+                        f"duration_ms={(time.monotonic()-start)*1000:.2f}")
+                raise
+            if LOG_MQTT_PUBACK:
+                log(f"[S{sess.sid}] PUBACK id={pkt_id} write_ok "
+                    f"duration_ms={(time.monotonic()-start)*1000:.2f}")
         if bridge:
             bridge.publish(f"raw/{topic.replace('$', '_').replace('#', '_')}", msg, retain=True)
         return
@@ -659,24 +724,25 @@ def handle_packet(sess, ptype, flags, payload):
             off += 1
         if not topics:
             raise ProtocolError("empty subscription")
-        sess.mark_packet()
+        sess.mark_packet("SUBSCRIBE")
         body = struct.pack(">H", pkt_id) + bytes(min(q, 1) for _, q in topics)
         sess.write(bytes([0x90]) + encode_remaining_length(len(body)) + body)
         log(f"{sess.addr} SUBSCRIBE pkt_id={pkt_id} topics={len(topics)}")
         return
     if ptype == PINGREQ and flags == 0 and not payload:
-        sess.mark_packet()
+        sess.mark_packet("PINGREQ")
         sess.write(bytes([0xD0, 0x00]))
         if LOG_MQTT_PING:
             log(f"{sess.addr} PINGREQ -> PINGRESP")
         return
     if ptype == PUBACK and flags == 0 and len(payload) == 2:
         pkt_id, _ = packet_id(payload, 0)
-        sess.mark_packet()
-        log(f"{sess.addr} PUBACK pkt_id={pkt_id}")
+        sess.mark_packet("PUBACK")
+        if LOG_MQTT_PUBACK:
+            log(f"[S{sess.sid}] RX PUBACK id={pkt_id}")
         return
     if ptype == DISCONNECT and flags == 0 and not payload:
-        sess.mark_packet()
+        sess.mark_packet("DISCONNECT")
         raise SessionClosed("client_disconnect")
     # Unsupported/malformed packets are not considered proof of session health.
     raise ProtocolError(f"unsupported or malformed control packet type={ptype}")
@@ -697,6 +763,8 @@ def handle_client(tls_sock, addr):
         reason = f"protocol_error: {exc}"
     except ssl.SSLError as exc:
         reason = f"tls_error: {type(exc).__name__}"
+    except ConnectionResetError:
+        reason = "connection_reset"
     except OSError as exc:
         reason = f"io_error: {type(exc).__name__}"
     except Exception as exc:
@@ -704,6 +772,8 @@ def handle_client(tls_sock, addr):
     finally:
         sess.request_stop(reason)
         sess.close()
+        if LOG_MQTT_PUBACK:
+            log(f"[S{sess.sid}] CLOSE last_rx={sess.last_rx} last_tx={sess.last_tx} reason={reason}")
         log(f"{addr} closed (client_id={sess.client_id}, reason={reason})")
 
 
@@ -821,8 +891,14 @@ def main():
         log(f"bridging captured PUBLISHes to mqtt://{UPSTREAM_HOST}:{UPSTREAM_PORT} prefix={PREFIX}")
         log(f"watchdog: keepalive={ENFORCE_KEEPALIVE} telemetry={TELEMETRY_WATCHDOG} "
             f"timeout={TELEMETRY_TIMEOUT_MINUTES}min log_ping={LOG_MQTT_PING}")
+        sock.settimeout(POLL_INTERVAL)
         while True:
-            client, addr = sock.accept()
+            if bridge.diag:
+                bridge.diag.flush(bridge)
+            try:
+                client, addr = sock.accept()
+            except socket.timeout:
+                continue
             if not slots.acquire(blocking=False):
                 log(f"{addr} connection rejected: worker limit")
                 client.close()

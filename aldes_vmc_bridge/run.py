@@ -58,7 +58,12 @@ def main():
     timeout = opt.get("telemetry_timeout_minutes", 30)
     if type(timeout) is not int or not 15 <= timeout <= 1440:
         sys.exit("[add-on] FATAL: telemetry_timeout_minutes must be in 15..1440.")
+    interval = opt.get("diagnostics_interval_seconds", 60)
+    if type(interval) is not int or not 10 <= interval <= 300:
+        sys.exit("[add-on] FATAL: diagnostics_interval_seconds must be in 10..300.")
     bool_options = {
+        "diagnostics_enabled": (True, "DIAGNOSTICS_ENABLED"),
+        "log_mqtt_puback": (False, "LOG_MQTT_PUBACK"),
         "enforce_keepalive": (True, "ENFORCE_KEEPALIVE"),
         "telemetry_watchdog": (True, "TELEMETRY_WATCHDOG"),
         "log_mqtt_ping": (True, "LOG_MQTT_PING"),
@@ -82,6 +87,7 @@ def main():
         "CERT_DIR": os.getenv("CERT_DIR", "/data"),   # persists between restarts
         "LOG_FILE": os.getenv("LOG_FILE", "/dev/null"),  # the logs go to the Log tab
         "TELEMETRY_TIMEOUT_MINUTES": str(timeout),
+        "DIAGNOSTICS_INTERVAL_SECONDS": str(interval),
         **settings,
     })
     print(f"[add-on] MQTT {host}:{port} (auth: {'oui' if user else 'non'}), "

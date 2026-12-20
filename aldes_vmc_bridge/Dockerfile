@@ -8,6 +8,6 @@ ENV PYTHONWARNINGS="ignore::DeprecationWarning" \
 RUN pip install --no-cache-dir "paho-mqtt==1.6.1" cryptography
 
 WORKDIR /app
-COPY fake_iothub.py run.py /app/
+COPY diagnostics.py fake_iothub.py run.py /app/
 
 CMD ["python3", "-u", "/app/run.py"]
