@@ -31,6 +31,40 @@ REASONS = {"keepalive_timeout", "telemetry_timeout", "client_disconnect", "conne
            "bridge_shutdown", "send_timeout", "unknown"}
 
 
+MAX_CLOSURES = 10
+
+
+def valid_closure(row):
+    # Only republish known metadata, even after a damaged or edited save file.
+    counts = {"session_id", "ping_count", "publish_count"}
+    optional = {"last_publish_id", "last_publish_bytes"}
+    times = {"last_ping_age_s", "last_publish_age_s", "last_puback_duration_ms"}
+    choices = {"reason": REASONS, "last_puback": (None, "failed", "write_ok"),
+               "last_rx": ("CONNECT", "SUBSCRIBE", "PUBLISH", "PINGREQ", "PUBACK", "DISCONNECT"),
+               "last_tx": (None, "CONNACK", "SUBACK", "PUBLISH", "PINGRESP", "PUBACK")}
+    if not isinstance(row, dict) or row.keys() != (
+            counts | optional | times | set(choices) | {"at", "session_duration_seconds", "tcp"}):
+        return False
+
+    def integer(n):
+        return type(n) is int and 0 <= n < 2**63
+
+    def duration(n):
+        return type(n) in (float, int) and 0 <= n < 1e15
+
+    tcp = row["tcp"]
+    return (isinstance(row["at"], str) and len(row["at"]) == 29
+            and datetime.fromisoformat(row["at"]).tzinfo is not None
+            and all(integer(row[k]) for k in counts)
+            and all(row[k] is None or integer(row[k]) for k in optional)
+            and all(row[k] is None or duration(row[k]) for k in times)
+            and duration(row["session_duration_seconds"])
+            and all(row[k] in values for k, values in choices.items())
+            and (tcp is None or (isinstance(tcp, dict)
+                 and tcp.keys() == {"unacked", "rtt_us", "total_retrans"}
+                 and all(integer(n) for n in tcp.values()))))
+
+
 def discover(client, prefix, discovery, device, interval, enabled):
     base = device["identifiers"][0]
     root = prefix + "/diagnostics/"
@@ -54,11 +88,18 @@ def discover(client, prefix, discovery, device, interval, enabled):
             cfg.update(device_class="duration", unit_of_measurement="s")
         elif kind == "count":
             cfg.update(state_class="total_increasing")
+        if field == "connected":
+            cfg.update(json_attributes_topic=root + topic,
+                       json_attributes_template=(
+                           "{{ dict(ping_count=value_json.get('ping_count'), "
+                           "publish_count=value_json.get('publish_count'), "
+                           "last_ping_at=value_json.get('last_ping_at')) | to_json }}"))
         if field == "disconnections":
             cfg.update(json_attributes_topic=root + topic,
                        json_attributes_template=(
                            "{{ dict(value_json.windows, "
                            "last_session_duration_seconds=value_json.get('last_session_duration_seconds'), "
+                           "recent_closures=value_json.get('recent_closures', []), "
                            "disconnect_reasons=value_json.get('disconnect_reasons')) | to_json }}"))
         client.publish(path, json.dumps(cfg), qos=1, retain=True)
 
@@ -81,7 +122,7 @@ class Diagnostics:
         self.pending = set()
         self.data = {field: 0 if kind == "count" else None
                      for _, _, topic, field, kind in ENTITIES if topic in ("statistics", "telemetry")}
-        self.data.update(history=[], since=utc(), last_session_duration_seconds=None,
+        self.data.update(history=[], recent_closures=[], since=utc(), last_session_duration_seconds=None,
                          disconnect_reasons=dict.fromkeys(sorted(REASONS | {"legacy"}), 0))
         try:
             saved = json.loads(path.read_text())
@@ -95,6 +136,8 @@ class Diagnostics:
     def validate(self, saved):
         if not isinstance(saved, dict):
             raise ValueError
+        # No packet context can be reconstructed for pre-1.2.2 closures.
+        saved.setdefault("recent_closures", [])
         # 1.2.0 only distinguished watchdog counts. Never infer earlier causes.
         if saved.keys() == self.data.keys() - {"last_session_duration_seconds", "disconnect_reasons"}:
             counts = self.data["disconnect_reasons"].copy()
@@ -105,7 +148,16 @@ class Diagnostics:
         if saved.keys() != self.data.keys():
             raise ValueError
         for key, value in saved.items():
-            if key == "history":
+            if key == "recent_closures":
+                try:
+                    valid = (isinstance(value, list) and len(value) <= MAX_CLOSURES
+                             and all(valid_closure(row) for row in value))
+                except (TypeError, ValueError, OverflowError):
+                    valid = False
+                if not valid:
+                    self.log("Diagnostics: invalid closure history, keeping counters")
+                    saved[key] = []
+            elif key == "history":
                 if (not isinstance(value, list) or len(value) > 1024 or
                         any(type(t) not in (int, float) or not 0 <= t < 1e12 for t in value)):
                     raise ValueError
@@ -161,6 +213,7 @@ class Diagnostics:
             self.owner = session
             self.session = dict(connected=True, session_id=session.sid, connected_at=now,
                                 last_packet_at=now, last_packet_type="CONNECT",
+                                ping_count=0, publish_count=0, last_ping_at=None,
                                 keepalive_seconds=session.keepalive,
                                 keepalive_timeout_seconds=session.keepalive_limit)
             self.events.append(dict(event=event, at=now, session_id=session.sid))
@@ -171,7 +224,10 @@ class Diagnostics:
             if self.owner is not session:
                 return
             now = utc()
-            self.session.update(last_packet_at=now, last_packet_type=kind)
+            self.session.update(last_packet_at=now, last_packet_type=kind,
+                                ping_count=session.ping_count, publish_count=session.publish_count)
+            if kind == "PINGREQ":
+                self.session["last_ping_at"] = now
             self.pending.add("session")
             if measurement:
                 self.data["last_telemetry_at"] = now
@@ -202,8 +258,10 @@ class Diagnostics:
                 self.data["history"] = (self.data["history"] + [time.time()])[-1024:]
             self.session = dict(connected=False, connected_at=None, last_packet_at=None,
                                 keepalive_seconds=None)
-            self.events.append(dict(event="disconnected", at=now, reason=reason,
-                                    session_id=session.sid, session_duration_seconds=duration))
+            closure = dict(at=now, reason=reason, session_id=session.sid,
+                           session_duration_seconds=duration, **session.close_context(self.down_since))
+            self.data["recent_closures"] = ([closure] + self.data["recent_closures"])[:MAX_CLOSURES]
+            self.events.append(dict(event="disconnected", **closure))
             self.dirty = True
             self.pending.update(("session", "statistics"))
 

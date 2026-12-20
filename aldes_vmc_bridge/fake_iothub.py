@@ -48,7 +48,7 @@ HA_DISCOVERY_PREFIX = os.getenv("HA_DISCOVERY_PREFIX", "homeassistant")
 
 HOST = "0.0.0.0"
 PORT = 8883
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 
 def env_bool(name, default):
@@ -474,12 +474,27 @@ def is_measurement(topic, payload):
     return inspect_publish(topic, payload)[0]
 
 
+def tcp_snapshot(sock):
+    # Linux UAPI struct tcp_info, native byte order, through tcpi_total_retrans.
+    # Only the TLS worker queries the socket, before shutdown.
+    if sys.platform != "linux" or not hasattr(socket, "TCP_INFO"):
+        return None
+    try:
+        raw = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 104)
+        unacked, rtt_us, total_retrans = struct.unpack_from("=24xI40xI28xI", raw)
+        return dict(unacked=unacked, rtt_us=rtt_us, total_retrans=total_retrans)
+    except (OSError, AttributeError, TypeError, ValueError, struct.error):
+        return None
+
+
 class Session:
     def __init__(self, sock, addr):
         self.sock = sock
         self.addr = addr
         self.sid = next(SESSION_IDS)
         self.last_rx = self.last_tx = None
+        self.last_ping = self.tcp = None
+        self.ping_count = self.publish_count = 0
         self.publish_at = self.publish_id = self.publish_bytes = None
         self.ack_result = self.ack_ms = None
         self.diag = bridge.diag if bridge else None
@@ -493,17 +508,34 @@ class Session:
         self.stop_event = threading.Event()
         self.stop_reason = None
         self.stop_lock = threading.Lock()
+        self.context_lock = threading.Lock()
         self.commands = queue.Queue(maxsize=MAX_PENDING_COMMANDS)
+
+    def close_context(self, now):
+        def age(stamp):
+            return None if stamp is None else round(max(0, now - stamp), 3)
+
+        with self.context_lock:
+            return dict(ping_count=self.ping_count, publish_count=self.publish_count,
+                        last_ping_age_s=age(self.last_ping), last_rx=self.last_rx, last_tx=self.last_tx,
+                        last_publish_age_s=age(self.publish_at), last_publish_bytes=self.publish_bytes,
+                        last_publish_id=self.publish_id, last_puback=self.ack_result,
+                        last_puback_duration_ms=float(self.ack_ms) if self.ack_ms is not None else None,
+                        tcp=self.tcp)
 
     def close_summary(self, now):
         def age(stamp):
             return "-" if stamp is None else f"{now-stamp:.3f}"
 
+        tcp = self.tcp or {}
         return (f"session_duration_s={age(self.connected_at)} last_rx={self.last_rx} "
                 f"last_tx={self.last_tx} last_publish_age_s={age(self.publish_at)} "
                 f"last_publish_bytes={self.publish_bytes if self.publish_bytes is not None else '-'} "
                 f"last_publish_id={self.publish_id or '-'} last_puback={self.ack_result or '-'} "
-                f"last_puback_duration_ms={self.ack_ms or '-'}")
+                f"last_puback_duration_ms={self.ack_ms or '-'} "
+                f"last_ping_age_s={age(self.last_ping)} ping_count={self.ping_count} "
+                f"publish_count={self.publish_count} tcp_unacked={tcp.get('unacked', '-')} "
+                f"tcp_total_retrans={tcp.get('total_retrans', '-')} tcp_rtt_us={tcp.get('rtt_us', '-')}")
 
     def request_stop(self, reason):
         with self.stop_lock:
@@ -566,11 +598,25 @@ class Session:
         finally:
             self.sock.settimeout(POLL_INTERVAL)
 
-    def mark_packet(self, kind, measurement=False):
-        self.last_packet = time.monotonic()
-        self.last_rx = kind
-        if measurement:
-            self.last_telemetry = self.last_packet
+    def record_ack(self, result, start):
+        elapsed = f"{(time.monotonic()-start)*1000:.2f}"
+        with self.context_lock:
+            self.ack_result, self.ack_ms = result, elapsed
+
+    def mark_packet(self, kind, measurement=False, publish_id=None, publish_bytes=None):
+        with self.context_lock:
+            self.last_packet = time.monotonic()
+            self.last_rx = kind
+            if kind == "PINGREQ":
+                self.ping_count += 1
+                self.last_ping = self.last_packet
+            elif kind == "PUBLISH":
+                self.publish_count += 1
+                self.publish_at = self.last_packet
+                self.publish_id, self.publish_bytes = publish_id, publish_bytes
+                self.ack_result = self.ack_ms = None
+            if measurement:
+                self.last_telemetry = self.last_packet
         if self.diag:
             self.diag.packet(self, kind, measurement)
 
@@ -633,6 +679,8 @@ class Session:
 
     def close(self):
         self.request_stop("closed")
+        if self.connected_at is not None and (self.diag or LOG_MQTT_PUBACK):
+            self.tcp = tcp_snapshot(self.sock)
         self.unregister()
         # A TCP FIN is sufficient to trigger the Box's normal reconnection.
         # Do not call unwrap(): waiting for a peer TLS close_notify could hang.
@@ -717,28 +765,24 @@ def handle_packet(sess, ptype, flags, payload):
             pkt_id, off = packet_id(payload, off)
         msg = payload[off:]
         measurement, detail = inspect_publish(topic, msg)
-        sess.mark_packet("PUBLISH", measurement)
-        sess.publish_at, sess.publish_id, sess.publish_bytes = sess.last_packet, pkt_id, len(msg)
-        sess.ack_result = sess.ack_ms = None
+        sess.mark_packet("PUBLISH", measurement, pkt_id, len(msg))
         log(f"[S{sess.sid}] RX PUBLISH qos={qos} bytes={len(msg)}"
             + (f" id={pkt_id} dup={int(bool(flags & 8))}" if LOG_MQTT_PUBACK else "")
             + (f" {detail}" if LOG_MQTT_PUBLISH_FIELDS else ""))
         if qos == 1:
             if LOG_MQTT_PUBACK:
                 log(f"[S{sess.sid}] TX PUBACK id={pkt_id}")
-                start = time.monotonic()
+            start = time.monotonic()
             try:
                 sess.write(bytes([0x40, 0x02]) + struct.pack(">H", pkt_id))
             except Exception as exc:
+                sess.record_ack("failed", start)
                 if LOG_MQTT_PUBACK:
-                    sess.ack_result = "failed"
-                    sess.ack_ms = f"{(time.monotonic()-start)*1000:.2f}"
                     log(f"[S{sess.sid}] PUBACK id={pkt_id} failed={type(exc).__name__} "
                         f"duration_ms={sess.ack_ms}")
                 raise
+            sess.record_ack("write_ok", start)
             if LOG_MQTT_PUBACK:
-                sess.ack_result = "write_ok"
-                sess.ack_ms = f"{(time.monotonic()-start)*1000:.2f}"
                 log(f"[S{sess.sid}] PUBACK id={pkt_id} write_ok "
                     f"duration_ms={sess.ack_ms}")
         if bridge:

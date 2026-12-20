@@ -2,9 +2,17 @@
 
 Application Home Assistant OS pour collecter localement les mesures d'une Aldes EasyHome PureAir Compact Connect équipée d'une AldesConnect Box, et piloter ses modes via MQTT.
 
-**Version 1.2.1** — analyse des fermetures de session et des publications MQTT.
+**Version 1.2.2** — suivi des pings, diagnostic TCP et historique des fermetures MQTT.
 
 Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point de terminaison MQTT/TLS Azure attendu par la Box et transmet les données à Mosquitto. La télémétrie de ce pont n'est pas relayée vers Azure ; cela ne garantit pas que la Box n'effectue aucune autre connexion Internet.
+
+## Nouveautés de la version 1.2.2
+
+- Date du dernier PINGREQ et âge de ce ping à la fermeture.
+- Compteurs de PINGREQ et PUBLISH entrants par session.
+- Statistiques TCP Linux à la fermeture quand le système les fournit.
+- Historique persistant des dix dernières sessions terminées.
+- Nouveaux attributs Home Assistant sur **Session MQTT** et **Déconnexions**. Les 34 entités, les commandes, les publications brutes et les délais des watchdogs restent inchangés.
 
 ## Nouveautés de la version 1.2.1
 
@@ -69,11 +77,17 @@ Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point d
 | `log_mqtt_puback` | false | Tracer temporairement les PUBACK, les identifiants de paquet, DUP, la durée des écritures et le dernier échange avant fermeture. |
 | `log_mqtt_publish_fields` | false | Ajouter aux traces RX les noms autorisés des champs présents et le nombre des autres champs. Indépendant de la trace PUBACK. |
 
+## Mise à jour depuis la version 1.2.1
+
+Sauvegarder le module et ses données avant la mise à jour. Conserver les options actuelles avec `diagnostics_enabled: true`. Aucune nouvelle option à saisir. Mettre à jour uniquement le pont, puis vérifier sa version, la découverte des 34 entités, la reprise des compteurs et la réception de nouvelles mesures.
+
+Les anciennes fermetures restent comptabilisées. Leur contexte détaillé ne peut pas être reconstitué. L’historique commence vide et se remplit à partir de la première fermeture en 1.2.2, y compris lors d’un arrêt propre. Pour revenir en 1.2.1, restaurer la sauvegarde complète. L’ancien lecteur rejette le champ supplémentaire du fichier et réinitialiserait les compteurs.
+
 ## Mise à jour depuis la version 1.2.0
 
 Sauvegarder l’application **avec ses données** avant la mise à jour. Conserver les options existantes et mettre à jour le pont seul. Vérifier la version, les deux lignes de découverte, le signal et une nouvelle mesure. Aucun changement de configuration Home Assistant requis.
 
-La migration conserve les totaux, les fenêtres et les dates. Elle reprend les deux compteurs de watchdog et regroupe les autres déconnexions antérieures dans `legacy`. La durée reste inconnue jusqu’à la première fermeture en 1.2.1. Pour revenir en 1.2.0, restaurer la sauvegarde complète. Le lecteur 1.2.0 rejette les nouveaux champs du fichier et réinitialiserait les compteurs.
+La migration conserve les totaux, les fenêtres et les dates. Elle reprend les deux compteurs de watchdog et regroupe les autres déconnexions antérieures dans `legacy`. La durée reste inconnue jusqu’à la première fermeture après migration. Pour revenir en 1.2.0, restaurer la sauvegarde complète. Le lecteur 1.2.0 rejette les nouveaux champs du fichier et réinitialiserait les compteurs.
 
 ## Mise à jour depuis la version 1.1.0
 
@@ -121,10 +135,10 @@ Sous `<topic_prefix>/diagnostics/`, les messages JSON utilisent `schema_version:
 | --- | --- | --- |
 | `availability` | Oui | `online` lors du signal, `offline` à l'arrêt ou par testament MQTT après détection de rupture. |
 | `heartbeat` | Non | `at`, `online`, `version`. Le signal dépend de la boucle d'écoute et de la progression du worker actif. |
-| `session` | Non | `connected`, `connected_at`, `last_packet_at`, `keepalive_seconds`. En session, aussi `session_id`, `last_packet_type` et `keepalive_timeout_seconds` (null si inactif). |
+| `session` | Non | `connected`, `connected_at`, `last_packet_at`, `keepalive_seconds`. En session, aussi `ping_count`, `publish_count`, `last_ping_at`, `session_id`, `last_packet_type` et `keepalive_timeout_seconds` (null si inactif). |
 | `telemetry` | Oui | `last_telemetry_at`, date de réception par le pont d'une publication avec au moins un champ de mesure reconnu non nul. |
-| `statistics` | Oui | `disconnections`, `reconnections`, `keepalive_timeouts`, `telemetry_timeouts`, `broker_reconnections`, `last_disconnect_at`, `last_disconnect_reason`, `last_reconnect_at`, `last_downtime_seconds`, `windows`, `last_session_duration_seconds`, `disconnect_reasons`. |
-| `events` | Non | `event` (connected, disconnected, reconnected), `at`, `session_id` local au processus et, à la fermeture, `reason` et `session_duration_seconds`. Flux indicatif, sans garantie de livraison. |
+| `statistics` | Oui | `disconnections`, `reconnections`, `keepalive_timeouts`, `telemetry_timeouts`, `broker_reconnections`, `last_disconnect_at`, `last_disconnect_reason`, `last_reconnect_at`, `last_downtime_seconds`, `windows`, `last_session_duration_seconds`, `disconnect_reasons`, `recent_closures`. |
+| `events` | Non | `event` (connected, disconnected, reconnected), `at`, `session_id` local au processus et, à la fermeture, le contexte décrit ci-dessous. Flux indicatif, sans garantie de livraison. |
 
 Les deux capteurs binaires indiquent la présence du pont et la session Box. Les 14 capteurs donnent six dates, deux durées en secondes, le dernier motif et cinq compteurs. Les états de session et du signal expirent après trois périodes et sont republiés après reconnexion ou réception du statut HA `online`. Un pont hors ligne rend ces entités indisponibles. Le signal courant doit être vérifié même si le broker rejoue `online`. Une panne complète du broker nécessite une vérification indépendante.
 
@@ -135,6 +149,44 @@ Les compteurs et dates historiques sont sauvegardés dans `/data/diagnostics.jso
 Depuis la 1.2.1, le capteur **Déconnexions** expose aussi `last_session_duration_seconds` (du CONNECT accepté à la fermeture, précision milliseconde) et `disconnect_reasons` (totaux cumulés par motif normalisé). La somme des motifs, y compris `legacy`, donne le nombre de déconnexions. Une fin de lecture `peer_closed` correspond à `connection_closed`, distinct de `client_disconnect` (paquet DISCONNECT), `connection_reset`, `bridge_shutdown` et des deux watchdogs. Un ancien message retenu peut donner deux attributs nuls.
 
 Les attributs du compteur de déconnexions exposent `windows.watchdogs_6h`, `windows.watchdogs_24h` et `windows.since` sous les noms `watchdogs_6h`, `watchdogs_24h` et `since`. Ces fenêtres glissantes comptent uniquement les fermetures pour silence MQTT ou absence de télémétrie, sur les 1 024 dernières fermetures de ce type. Vérifier la durée d'observation avant d'interpréter un zéro.
+
+### Attributs de session et historique en 1.2.2
+
+Sur **Session MQTT**, `ping_count` et `publish_count` repartent de zéro au CONNECT accepté. Ils comptent les PINGREQ et PUBLISH MQTT entrants valides, y compris QoS 0 et doublons, indépendamment de la présence de mesures. `last_ping_at` reste nul avant le premier ping. Sans session, les trois attributs valent `null`.
+
+Sur **Déconnexions**, `recent_closures` contient au plus dix objets, le plus récent en premier. Chaque objet reprend les données de l’événement `disconnected` sans l’enveloppe `schema_version` et `event`. Les compteurs cumulés et les fenêtres de watchdog restent indépendants de cette limite.
+
+| Champs | Lecture |
+| --- | --- |
+| `at`, `session_id`, `reason`, `session_duration_seconds` | Date UTC de fin, numéro local au processus, motif normalisé et durée. Le numéro peut être réutilisé après redémarrage. |
+| `ping_count`, `publish_count`, `last_ping_age_s` | Totaux de la session et secondes depuis le dernier PINGREQ à la fermeture. |
+| `last_rx`, `last_tx` | Types des derniers paquets MQTT reçus et écrits. |
+| `last_publish_age_s`, `last_publish_bytes`, `last_publish_id` | Âge du dernier PUBLISH en secondes, taille du contenu en octets et identifiant si QoS 1. |
+| `last_puback`, `last_puback_duration_ms` | Résultat local de l’écriture pour ce PUBLISH (`write_ok`, `failed` ou `null`) et durée en millisecondes. |
+| `tcp` | Instantané côté pont. `unacked` indique les segments en attente d’acquittement, `total_retrans` les retransmissions cumulées de la connexion et `rtt_us` l’estimation du temps aller-retour en microsecondes. |
+
+Une information absente vaut `null`. La lecture de [TCP_INFO sous Linux](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h) précède la fermeture de la socket par son propriétaire. Elle peut manquer sur certaines plateformes, lors d’un remplacement de session ou d’un arrêt. Un compteur TCP à zéro ne prouve pas que le logiciel de la Box a traité un PUBACK. Une retransmission ne désigne pas le paquet MQTT concerné.
+
+La trace CLOSE enrichie reste liée à `log_mqtt_puback`. Les attributs restent disponibles avec les traces désactivées. Aucun contenu de publication, identifiant matériel ni secret n’entre dans l’historique. Vérifier la fraîcheur du signal avant d’interpréter un message de statistiques retenu.
+
+Dans **Outils de développement → Modèle**, adapter au besoin les deux identifiants générés par Home Assistant. Attendre un ping et une publication, puis vérifier la première fermeture naturelle sans interrompre la Box.
+
+```jinja
+{% set s = 'binary_sensor.aldes_vmc_session_mqtt' %}
+{% set d = 'sensor.aldes_vmc_deconnexions' %}
+{% set h = state_attr(d, 'recent_closures') %}
+Session {{ states(s) }}
+PINGREQ {{ state_attr(s, 'ping_count') }}
+PUBLISH {{ state_attr(s, 'publish_count') }}
+Dernier ping {{ state_attr(s, 'last_ping_at') }}
+{% if h is none %}
+Historique indisponible
+{% elif h %}
+{{ h[0] | to_json(pretty_print=True) }}
+{% else %}
+Aucune fermeture enregistrée en 1.2.2
+{% endif %}
+```
 
 ## Développement
 

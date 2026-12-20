@@ -159,6 +159,11 @@ class Sessions(unittest.TestCase):
             self.assertEqual(diag.data["last_disconnect_reason"], "client_disconnect")
             logs = str(b.log.call_args_list)
             self.assertIn("PUBACK id=7 write_ok", logs)
+            row, = diag.data["recent_closures"]
+            self.assertEqual((row["ping_count"], row["publish_count"]), (2, 2))
+            self.assertEqual(row["last_rx"], "DISCONNECT")
+            self.assertEqual(row["last_tx"], "PINGRESP")
+            self.assertEqual(row["last_puback"], "write_ok")
             self.assertNotIn("synthetic-secret", logs)
 
     def test_publish_ping_peer_closed(self):
@@ -276,6 +281,23 @@ class Sessions(unittest.TestCase):
 
 
 class Compatibility(unittest.TestCase):
+    def test_linux_tcp_info(self):
+        sock = mock.Mock()
+        raw = bytearray(104)
+        for offset, value in ((24, 2), (68, 12000), (100, 5)):
+            struct.pack_into("=I", raw, offset, value)
+        sock.getsockopt.return_value = bytes(raw)
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(
+                socket, "TCP_INFO", 11, create=True):
+            self.assertEqual(b.tcp_snapshot(sock), dict(unacked=2, rtt_us=12000, total_retrans=5))
+            sock.getsockopt.assert_called_once_with(socket.IPPROTO_TCP, 11, 104)
+            sock.getsockopt.return_value = bytes(raw[:-1])
+            self.assertIsNone(b.tcp_snapshot(sock))
+            sock.getsockopt.side_effect = OSError("unavailable")
+            self.assertIsNone(b.tcp_snapshot(sock))
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertIsNone(b.tcp_snapshot(sock))
+
     def test_publish_fields_option(self):
         from aldes_vmc_bridge import run
         path = Path(TMP.name) / "options.json"
@@ -446,10 +468,99 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(counts["bridge_shutdown"], 1)
         self.assertEqual(sum(counts.values()), 3)
 
+    def test_watchdog_context_without_verbose_logs(self):
+        session = self.session
+        start = session.connected_at
+        payload = b'{"CO2":500,"private":"synthetic-secret"}'.ljust(282)
+        body = b.encode_string(b.BOX_EVENTS_TOPIC) + b"\x00\x9d" + payload
+        tcp = dict(unacked=1, total_retrans=3, rtt_us=405)
+        with mock.patch.object(time, "monotonic", return_value=start+59) as clock, \
+                mock.patch.object(b, "tcp_snapshot", return_value=tcp) as read_tcp, \
+                mock.patch.object(b, "log"):
+            b.handle_packet(session, b.PINGREQ, 0, b"")
+            clock.return_value += 23.101
+            b.handle_packet(session, b.PUBLISH, 2, body)
+            self.diag.flush(self.bridge)
+            live = self.last("session")
+            self.assertEqual((live["ping_count"], live["publish_count"]), (1, 1))
+            self.assertIsNotNone(live["last_ping_at"])
+            clock.return_value += 270.284
+            with self.assertRaisesRegex(b.SessionClosed, "keepalive_timeout"):
+                session.check_deadlines()
+            session.request_stop("keepalive_timeout")
+            session.close()
+            read_tcp.assert_called_once_with(session.sock)
+            self.diag.flush(self.bridge)
+        row = self.last("statistics")["recent_closures"][0]
+        self.assertEqual(row["last_ping_age_s"], 293.385)
+        self.assertEqual(row["last_publish_age_s"], 270.284)
+        self.assertEqual(row["last_publish_bytes"], 282)
+        self.assertEqual(row["last_publish_id"], 157)
+        self.assertEqual(row["last_puback"], "write_ok")
+        self.assertEqual(row["last_puback_duration_ms"], 0)
+        self.assertEqual(row["tcp"], tcp)
+        self.assertEqual(self.last("events"), dict(row, event="disconnected", schema_version=1))
+        self.assertNotIn("synthetic-secret", self.path.read_text())
+        self.assertEqual(self.load().data["recent_closures"], [row])
+        summary = session.close_summary(start+352.385)
+        self.assertIn("last_ping_age_s=293.385 ping_count=1 publish_count=1", summary)
+        self.assertIn("tcp_unacked=1 tcp_total_retrans=3 tcp_rtt_us=405", summary)
+
+    def test_session_counts_and_replacement(self):
+        self.session.mark_packet("PINGREQ")
+        self.session.mark_packet("PINGREQ")
+        self.session.mark_packet("PUBLISH")
+        new = self.connect()
+        self.session.close()
+        self.diag.flush(self.bridge)
+        row, = self.last("statistics")["recent_closures"]
+        self.assertEqual((row["ping_count"], row["publish_count"]), (2, 1))
+        self.assertEqual(row["reason"], "session_replaced")
+        self.assertIsNone(row["tcp"])
+        live = self.last("session")
+        self.assertEqual((live["ping_count"], live["publish_count"]), (0, 0))
+        self.assertIsNone(live["last_ping_at"])
+        new.close()
+        row = self.diag.data["recent_closures"][0]
+        self.assertIsNone(row["last_ping_age_s"])
+        self.assertIsNone(row["last_publish_age_s"])
+        self.assertIsNone(row["last_puback"])
+
+    def test_bounded_history_offline_and_restart(self):
+        self.bridge.client.is_connected.return_value = False
+        session = self.session
+        ids = []
+        for i in range(12):
+            ids.insert(0, session.sid)
+            session.request_stop("peer_closed")
+            session.close()
+            self.diag.flush(self.bridge)
+            session = self.connect()
+        self.bridge.publish.assert_not_called()
+        restored = self.load()
+        self.assertEqual(restored.data["disconnections"], 12)
+        restored.broker_connected()
+        self.bridge.client.is_connected.return_value = True
+        restored.flush(self.bridge)
+        rows = self.last("statistics")["recent_closures"]
+        self.assertEqual([row["session_id"] for row in rows], ids[:10])
+        self.assertFalse(any(c.args[0].endswith("events") for c in self.bridge.publish.call_args_list))
+
+    def test_migrate_121_and_discard_invalid_context_only(self):
+        self.diag.shutdown()
+        old = dict(self.diag.data)
+        row = old.pop("recent_closures")[0]
+        self.path.write_text(json.dumps(old))
+        self.assertEqual(self.load().data, dict(old, recent_closures=[]))
+        for bad in [dict(row, secret="hidden"), dict(row, publish_count=-1),
+                    dict(row, tcp={"private": 1}), dict(row, last_ping_age_s=float("nan"))]:
+            self.path.write_text(json.dumps(dict(old, recent_closures=[bad])))
+            self.assertEqual(self.load().data, dict(old, recent_closures=[]))
+
     def test_migrate_statistics_120(self):
         old = dict(self.diag.data, disconnections=8, keepalive_timeouts=3,
                    telemetry_timeouts=1, history=[time.time()], reconnections=6)
-        del old["disconnect_reasons"], old["last_session_duration_seconds"]
+        del old["disconnect_reasons"], old["last_session_duration_seconds"], old["recent_closures"]
         self.path.write_text(json.dumps(old))
         migrated = self.load()
         self.assertEqual({k: migrated.data[k] for k in old}, old)
@@ -473,6 +584,11 @@ class DiagnosticsTests(unittest.TestCase):
         summary = self.session.close_summary(self.session.publish_at + 15.704)
         self.assertIn("last_publish_age_s=15.704 last_publish_bytes=0", summary)
         self.assertIn("last_publish_id=- last_puback=- last_puback_duration_ms=-", summary)
+        self.session.close()
+        row = self.diag.data["recent_closures"][0]
+        self.assertIsNone(row["last_puback"])
+        self.assertIsNone(row["last_puback_duration_ms"])
+        self.assertEqual(row["last_publish_bytes"], 0)
 
     def test_window_expiry(self):
         now = time.time()
@@ -534,6 +650,11 @@ class DiagnosticsTests(unittest.TestCase):
             self.assertIn("id=7 dup=1", str(log.call_args_list))
             self.assertIn("PUBACK id=7 failed=", str(log.call_args_list))
             self.assertIn("last_puback=failed", self.session.close_summary(time.monotonic()))
+            self.session.request_stop("send_timeout")
+            self.session.close()
+            row = self.diag.data["recent_closures"][0]
+            self.assertEqual(row["last_puback"], "failed")
+            self.assertEqual(row["last_publish_id"], 7)
 
 
 if __name__ == "__main__":
