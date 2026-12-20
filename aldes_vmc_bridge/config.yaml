@@ -1,7 +1,8 @@
-name: "Aldes VMC Local Bridge"
-version: "1.0.1"
+name: "Aldes VMC Local Bridge (WeDloMiS)"
+version: "1.1.0"
+url: https://github.com/WeDloMiS/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge
 slug: aldes_vmc_bridge
-description: "Local MQTT Bridge for Aldes EasyHome PureAir Connect (replaces the Azure IoT Hub cloud)"
+description: "Local MQTT/TLS bridge for Aldes EasyHome PureAir Connect with session watchdogs"
 arch:
   - amd64
   - aarch64
@@ -20,6 +21,10 @@ options:
   device_model: "EasyHome PureAir"
   topic_prefix: "aldes/vmc"
   mqtt_port: 1883
+  enforce_keepalive: true
+  telemetry_watchdog: true
+  telemetry_timeout_minutes: 30
+  log_mqtt_ping: true
 schema:
   device_mac: str
   device_suffix: str
@@ -30,3 +35,7 @@ schema:
   mqtt_port: port
   mqtt_user: str?
   mqtt_password: password?
+  enforce_keepalive: bool
+  telemetry_watchdog: bool
+  telemetry_timeout_minutes: int(15,1440)
+  log_mqtt_ping: bool

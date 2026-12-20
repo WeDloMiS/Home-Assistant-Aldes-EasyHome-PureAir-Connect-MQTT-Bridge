@@ -1,45 +1,85 @@
-# Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge
-Home Assistant Add-on for local control of Aldes EasyHome PureAir Connect, by intercepting MQTT/TLS to Azure IoT Hub
+# Aldes VMC Local Bridge — WeDloMiS
 
-Makes the Connect Box believe it is communicating with Aldes Azure IoT Hub cloud, publishes its measurements to Home Assistant via MQTT (automatic discovery), and sends mode commands to it.
+Application Home Assistant OS pour collecter localement les mesures d'une Aldes EasyHome PureAir Compact Connect équipée d'une AldesConnect Box, et piloter ses modes via MQTT.
 
-## Installation
-- ## Add the repository
-Note: This is a repository for add-ons (containers), not HACS. Do not add it to HACS (which is for integrations, cards, and themes).
+**Version 1.1.0** — fiabilisation des sessions MQTT/TLS et reconnexion en cas de silence prolongé, sans redémarrage de la VMC ni de Home Assistant.
 
-- ## In HAOS:
+Ce projet est un fork communautaire, non affilié à Aldes. Il émule le point de terminaison MQTT/TLS Azure attendu par la Box et transmet les données à Mosquitto. La télémétrie de ce pont n'est pas relayée vers Azure ; cela ne garantit pas que la Box n'effectue aucune autre connexion Internet.
 
-  - **Select** Settings → Add-ons → Stores (at the bottom) → Add a repository
-  - **Enter** URL: https://github.com/DKFR67/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge
-  - **Tap** Create
+## Nouveautés de la version 1.1.0
 
-- ## Options
-  - **device_mac** (required): MAC address of the Wi-Fi module, e.g., '98D8632BD2F1'.
-  - **device_suffix** : '_EASYH' for an EasyHome PureAir Ventilation unit.
-  - **mqtt_host / mqtt_user / mqtt_password** : Leave blank to automatically use HA's Mosquitto.
-  - **topic_prefix** : Topic prefix (default 'aldes/vmc').
+- Détection et fermeture des sessions MQTT silencieuses selon le keepalive annoncé par la Box.
+- Watchdog indépendant de la télémétrie, configurable (30 minutes par défaut).
+- Reconnexion automatique à Mosquitto, y compris si le broker est indisponible au démarrage.
+- Gestion des délais TLS et des sessions concurrentes ; protection contre le rejeu de commandes retenues.
+- Journalisation des pings et des causes de fermeture sans identifiants d'authentification.
+- Compatibilité conservée avec les 18 entités MQTT Discovery de la version 1.0.1.
+- 15 tests automatisés hors ligne. La validation sur la Box physique et HAOS reste à effectuer.
 
-## Network Prerequisites
-1. The DNS server used by the VMC must resolve `aldesiotsuite.azure-devices.net` to the IP address of your Home Assistant instance. Any DNS server that supports local overrides should work. Replace `192.168.1.10` in the examples below with your Home Assistant IP.
+## Installation HAOS
 
-   **Example with AdGuard Home:** go to **Filters → DNS rewrites → Add DNS rewrite**:
-   - Domain: `aldesiotsuite.azure-devices.net`
-   - Answer: `192.168.1.10`
+1. Installer et configurer Mosquitto et l'intégration MQTT de Home Assistant.
+2. Ouvrir la boutique des applications (anciennement modules complémentaires), puis ajouter ce dépôt :
 
-   **Example with Technitium DNS Server:**
-   - Go to **Zones → Add Zone**, enter `aldesiotsuite.azure-devices.net` as the zone name and select **Primary Zone**.
-   - In this zone, click **Add Record**: Name `@`, Type `A`, IPv4 Address `192.168.1.10`.
+   `https://github.com/WeDloMiS/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge`
 
-   To check the result, replace `192.168.1.2` with your DNS server IP. The answer should be your Home Assistant IP:
+3. Installer **Aldes VMC Local Bridge (WeDloMiS)**. Ce dépôt n'est pas une intégration HACS.
+4. Renseigner les options ci-dessous, vérifier les prérequis réseau, puis démarrer l'application.
+5. Contrôler le journal : version, connexion Mosquitto (`rc=0`), connexion de la Box, PINGREQ/PINGRESP et publications de mesures. Les premières mesures peuvent n'arriver qu'après plusieurs minutes.
 
-       nslookup aldesiotsuite.azure-devices.net 192.168.1.2
+### Configuration réseau
 
-   Make sure the VMC actually uses this DNS server (usually set in your router's DHCP settings). If it still connects to the Aldes cloud, restart the Connect Box.
+- Le DNS utilisé par la Box doit résoudre `aldesiotsuite.azure-devices.net` vers l'adresse IP de Home Assistant. Exemple fictif : `192.168.1.10`. Utiliser une surcharge DNS locale (UDM, AdGuard Home, Technitium, etc.).
+- Vérifier cette résolution auprès du DNS réellement utilisé par la Box : `nslookup aldesiotsuite.azure-devices.net <IP_DNS>`.
+- Le port TCP **8883** doit être disponible sur HAOS et accessible à la Box. Si Mosquitto l'expose déjà, vérifier les dépendances avant de retirer son exposition TLS. Conserver son port MQTT 1883 pour le pont et les autres clients qui l'utilisent.
+- Ne pas exposer 8883 sur Internet. Limiter l'accès à la Box ou au réseau IoT de confiance. Le pont utilise un certificat auto-signé et conserve la compatibilité TLS ancienne requise par certains modules. Il ne valide pas les jetons SAS Azure.
+- Une seule instance du pont doit être active à la fois.
 
-2. Port `8883` on the Home Assistant host must be available for this add-on. If the Mosquitto add-on is using it, disable that port mapping in the Mosquitto add-on's **Configuration → Network** section (clear the field), then restart Mosquitto. Skip this if other devices need Mosquitto on port `8883`: both cannot use the same port.
+### Options
 
-3. Only run one bridge at a time: stop any other Aldes bridge before starting this one.
+| Option | Défaut | Rôle |
+| --- | --- | --- |
+| `device_mac` | obligatoire | MAC du module Wi-Fi, 12 caractères hexadécimaux (les séparateurs sont acceptés). |
+| `device_suffix` | `_EASYH` | Suffixe d'identification MQTT. |
+| `device_name` | Aldes VMC | Nom du périphérique Home Assistant. |
+| `device_model` | EasyHome PureAir | Modèle déclaré. |
+| `topic_prefix` | `aldes/vmc` | Préfixe des topics sur Mosquitto. |
+| `mqtt_host`, `mqtt_user`, `mqtt_password` | vides | Utiliser le service MQTT du Supervisor automatiquement ; sinon renseigner le broker et son authentification. |
+| `mqtt_port` | 1883 | Port du broker en mode manuel. |
+| `enforce_keepalive` | true | Fermer une session sans paquet MQTT valide pendant 1,5 × le keepalive annoncé par la Box. |
+| `telemetry_watchdog` | true | Fermer une session qui ne produit plus de mesures, même si les pings continuent. |
+| `telemetry_timeout_minutes` | 30 | Délai de silence des mesures (15 à 1440 minutes). |
+| `log_mqtt_ping` | true | Journaliser les pings MQTT ; désactivable pour alléger le journal. |
 
-## Credits
-Inspired by [djo1338/aldes-mqtt-bridge](https://github.com/djo1338/aldes-mqtt-bridge) and the work of [aalmazanarbs/hassio_aldes](https://github.com/aalmazanarbs/hassio_aldes)
-Adapted to my ventilation unit model and packaged as an add-on that can be used directly in Home Assistant.
+## Migration depuis la version 1.0.1 d'origine
+
+1. Sauvegarder la configuration et les options de l'application originale.
+2. Arrêter l'ancienne application, désactiver son démarrage automatique et son éventuel watchdog. Ne pas la désinstaller immédiatement.
+3. Installer ce fork depuis la boutique. Reprendre **à l'identique** la MAC, le suffixe, le nom du périphérique et le préfixe MQTT.
+4. Démarrer le fork ; vérifier la connexion, les mesures et les modes. Le fork possède son propre espace de données et peut générer un nouveau certificat auto-signé.
+5. En cas de problème, arrêter le fork, puis redémarrer l'application originale.
+
+Les topics et identifiants MQTT Discovery demeurent compatibles avec la version 1.0.1 : 13 capteurs, 1 sélecteur (Holiday, Daily, Guest, Boost) et 4 boutons. Aucune modification du dashboard n'est requise si les options d'identité restent identiques.
+
+## Surveillance et diagnostic
+
+Le keepalive MQTT est distinct de la publication des mesures. Une Box annonçant 180 s doit envoyer des paquets MQTT suffisamment souvent : le pont clôture la session silencieuse après 270 s. Les échanges PINGREQ/PINGRESP prolongent la session, mais pas le délai de fraîcheur des mesures.
+
+Le second watchdog laisse 30 minutes par défaut à la Box pour envoyer des mesures. Les messages JSON sans champ de mesure ne remettent pas ce délai à zéro. Après fermeture, la Box doit se reconnecter normalement ; le pont ne redémarre jamais matériellement la Box. Les journaux indiquent notamment `reason=keepalive_timeout`, `reason=telemetry_timeout` et `reason=superseded_session`.
+
+En cas de panne Mosquitto, le pont retente sa connexion et republie la découverte après reconnexion. Les publications reçues pendant l'indisponibilité peuvent être perdues ; aucune ancienne commande n'est rejouée. La réception d'un PUBACK ne garantit ni l'application effective d'une commande par la VMC ni l'enregistrement de la télémétrie dans HA.
+
+## Développement
+
+Tests locaux (sans matériel, sans broker réel) :
+
+```bash
+python3 -m pip install cryptography
+python3 -B -m unittest -v test_bridge
+```
+
+## Crédits et licence
+
+Fork du projet original [DKFR67](https://github.com/DKFR67/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge), lui-même inspiré de [djo1338/aldes-mqtt-bridge](https://github.com/djo1338/aldes-mqtt-bridge) et des travaux de [aalmazanarbs/hassio_aldes](https://github.com/aalmazanarbs/hassio_aldes).
+
+Licence [MIT](LICENSE). Le copyright d'origine est conservé.

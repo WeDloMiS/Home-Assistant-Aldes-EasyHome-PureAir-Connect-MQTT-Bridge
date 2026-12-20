@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Add-on entry point: HA options -> environment variables -> fake_iothub.py."""
-import json, os, runpy, sys, signal, urllib.request
+import json
+import os
+import re
+import runpy
+import signal
+import sys
+import urllib.request
 
 OPTIONS_FILE = os.getenv("OPTIONS_FILE", "/data/options.json")
 APP_FILE = os.getenv("APP_FILE", "/app/fake_iothub.py")
@@ -29,12 +35,12 @@ def supervisor_mqtt():
 def main():
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
-    
+
     with open(OPTIONS_FILE, encoding="utf-8") as f:
         opt = json.load(f)
 
-    mac = (opt.get("device_mac") or "").strip()
-    if not mac:
+    mac = (opt.get("device_mac") or "").strip().upper().replace(":", "").replace("-", "")
+    if not re.fullmatch(r"[0-9A-F]{12}", mac):
         sys.exit("[add-on] FATAL: The 'device_mac' option is required (Wi-Fi module MAC address, 12 hex characters).")
 
     host = (opt.get("mqtt_host") or "").strip()
@@ -49,6 +55,20 @@ def main():
         pwd = svc.get("password") or pwd
 
     suffix = opt.get("device_suffix", "_EASYH")
+    timeout = opt.get("telemetry_timeout_minutes", 30)
+    if type(timeout) is not int or not 15 <= timeout <= 1440:
+        sys.exit("[add-on] FATAL: telemetry_timeout_minutes must be in 15..1440.")
+    bool_options = {
+        "enforce_keepalive": (True, "ENFORCE_KEEPALIVE"),
+        "telemetry_watchdog": (True, "TELEMETRY_WATCHDOG"),
+        "log_mqtt_ping": (True, "LOG_MQTT_PING"),
+    }
+    settings = {}
+    for key, (default, env_key) in bool_options.items():
+        value = opt.get(key, default)
+        if type(value) is not bool:
+            sys.exit(f"[add-on] FATAL: {key} must be a boolean.")
+        settings[env_key] = str(value).lower()
     os.environ.update({
         "DEVICE_MAC": mac,
         "DEVICE_SUFFIX": suffix,
@@ -61,9 +81,11 @@ def main():
         "UPSTREAM_MQTT_PASS": pwd,
         "CERT_DIR": os.getenv("CERT_DIR", "/data"),   # persists between restarts
         "LOG_FILE": os.getenv("LOG_FILE", "/dev/null"),  # the logs go to the Log tab
+        "TELEMETRY_TIMEOUT_MINUTES": str(timeout),
+        **settings,
     })
     print(f"[add-on] MQTT {host}:{port} (auth: {'oui' if user else 'non'}), "
-          f"device {mac.upper().replace(':', '').replace('-', '')}{suffix}", flush=True)
+          f"device {mac}{suffix}", flush=True)
     runpy.run_path(APP_FILE, run_name="__main__")
 
 

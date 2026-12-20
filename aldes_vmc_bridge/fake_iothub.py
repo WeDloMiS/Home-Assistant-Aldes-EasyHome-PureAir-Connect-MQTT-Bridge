@@ -1,31 +1,20 @@
+"""Local MQTT/TLS endpoint for one configured Aldes Connect Box.
+
+The device speaks MQTT 3.1.1 over TLS to this bridge; Mosquitto remains
+the upstream broker. This is a deliberately limited compatibility endpoint,
+not a general-purpose MQTT broker or Azure authentication service.
 """
-Fake Azure IoT Hub MQTT/TLS broker for Aldes Connect Box.
-
-Architecture:
-  Connect Box --(MQTT/TLS)--> [this fake broker] --(MQTT)--> [user's Mosquitto] --> Home Assistant
-
-The box thinks it's talking to aldesiotsuite.azure-devices.net (DNS rewritten via Pi-hole).
-This broker:
-  - accepts the TLS connection with a self-signed cert (CN=aldesiotsuite.azure-devices.net)
-  - parses MQTT packets (CONNECT auth, SUBSCRIBE topics, PUBLISH telemetry)
-  - logs everything to a file
-  - bridges captured PUBLISHes to the user's existing Mosquitto under a clean topic prefix
-  - listens on the user's Mosquitto for command injections at <prefix>/cmd/+ and forwards to the box
-
-Env vars:
-  CERT_DIR               where to store the generated cert/key (default: /data)
-  UPSTREAM_MQTT_HOST     bridge destination (default: 127.0.0.1)
-  DEVICE_MAC             REQUIRED. The HF-LPB100 module MAC (12 hex chars, ':' or '-' OK)
-  DEVICE_NAME            HA device name (default: "Aldes VMC")
-  DEVICE_MODEL           HA device model (default: "Dee Fly Cube")
-  UPSTREAM_MQTT_PORT     bridge port (default: 1883)
-  UPSTREAM_MQTT_USER     optional auth
-  UPSTREAM_MQTT_PASS     optional auth
-  BRIDGE_TOPIC_PREFIX    topic prefix for republished messages (default: aldes/vmc)
-  LOG_FILE               additional log file (default: /logs/mitm.log)
-"""
-import json, os, socket, ssl, struct, sys, threading, time, queue
-from datetime import datetime, timedelta
+import json
+import os
+import queue
+import re
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 CERT_DIR = Path(os.getenv("CERT_DIR", "/data"))
@@ -39,20 +28,51 @@ UPSTREAM_PORT = int(os.getenv("UPSTREAM_MQTT_PORT", "1883"))
 UPSTREAM_USER = os.getenv("UPSTREAM_MQTT_USER", "") or None
 UPSTREAM_PASS = os.getenv("UPSTREAM_MQTT_PASS", "") or None
 PREFIX = os.getenv("BRIDGE_TOPIC_PREFIX", "aldes/vmc")
-LOG_FILE = os.getenv("LOG_FILE", "/logs/mitm.log")
+LOG_FILE = os.getenv("LOG_FILE", "/dev/null")
 
 # Device identity — DEVICE_MAC is REQUIRED
 _DEVICE_MAC_RAW = os.getenv("DEVICE_MAC", "").upper().replace(":", "").replace("-", "")
-if not _DEVICE_MAC_RAW or len(_DEVICE_MAC_RAW) != 12:
+if not re.fullmatch(r"[0-9A-F]{12}", _DEVICE_MAC_RAW):
     sys.exit("FATAL: DEVICE_MAC env var is required (12 hex chars, with or without ':')")
-_DEVICE_SUFFIX = os.getenv("DEVICE_SUFFIX", "_AIR")  # Aldes appends "_AIR" for ventilation
+_DEVICE_SUFFIX = os.getenv("DEVICE_SUFFIX", "_EASYH")  # Override for other Aldes products
 _DEVICE_ID_DEFAULT = _DEVICE_MAC_RAW + _DEVICE_SUFFIX
 DEVICE_NAME = os.getenv("DEVICE_NAME", "Aldes VMC")
-DEVICE_MODEL = os.getenv("DEVICE_MODEL", "Dee Fly Cube")
+DEVICE_MODEL = os.getenv("DEVICE_MODEL", "EasyHome PureAir")
 HA_DISCOVERY_PREFIX = os.getenv("HA_DISCOVERY_PREFIX", "homeassistant")
 
 HOST = "0.0.0.0"
 PORT = 8883
+VERSION = "1.1.0"
+
+
+def env_bool(name, default):
+    value = os.getenv(name)
+    if value is None:
+        return default
+    if value.lower() in ("true", "1", "yes"):
+        return True
+    if value.lower() in ("false", "0", "no"):
+        return False
+    raise ValueError(f"{name} must be a boolean")
+
+
+ENFORCE_KEEPALIVE = env_bool("ENFORCE_KEEPALIVE", True)
+TELEMETRY_WATCHDOG = env_bool("TELEMETRY_WATCHDOG", True)
+LOG_MQTT_PING = env_bool("LOG_MQTT_PING", True)
+TELEMETRY_TIMEOUT_MINUTES = int(os.getenv("TELEMETRY_TIMEOUT_MINUTES", "30"))
+if not 15 <= TELEMETRY_TIMEOUT_MINUTES <= 1440:
+    raise ValueError("TELEMETRY_TIMEOUT_MINUTES must be between 15 and 1440")
+TELEMETRY_TIMEOUT = TELEMETRY_TIMEOUT_MINUTES * 60
+
+TLS_HANDSHAKE_TIMEOUT = 15
+CONNECT_TIMEOUT = 15
+PACKET_TIMEOUT = 15
+POLL_INTERVAL = 1
+SEND_TIMEOUT = 5
+MAX_PACKET_SIZE = 64 * 1024
+MAX_CONNECTIONS = 8
+MAX_PENDING_COMMANDS = 16
+COMMAND_TTL = 15
 
 
 # ---------- logging ----------
@@ -81,6 +101,7 @@ def log(msg):
 
 def gen_cert():
     if CERT_FILE.exists() and KEY_FILE.exists():
+        KEY_FILE.chmod(0o600)
         return
     log(f"generating self-signed cert for {SERVER_CN}...")
     from cryptography import x509
@@ -98,8 +119,8 @@ def gen_cert():
         .subject_name(name).issuer_name(name)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(datetime.utcnow() - timedelta(days=1))
-        .not_valid_after(datetime.utcnow() + timedelta(days=365 * 10))
+        .not_valid_before(datetime.now(timezone.utc) - timedelta(days=1))
+        .not_valid_after(datetime.now(timezone.utc) + timedelta(days=365 * 10))
         .add_extension(
             x509.SubjectAlternativeName([
                 x509.DNSName(SERVER_CN),
@@ -110,11 +131,13 @@ def gen_cert():
         .sign(key, hashes.SHA256())
     )
     CERT_FILE.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    KEY_FILE.write_bytes(key.private_bytes(
-        encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.TraditionalOpenSSL,
-        encryption_algorithm=serialization.NoEncryption(),
-    ))
+    with os.fdopen(os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as fp:
+        os.fchmod(fp.fileno(), 0o600)
+        fp.write(key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.TraditionalOpenSSL,
+            encryption_algorithm=serialization.NoEncryption(),
+        ))
     log(f"cert written: {CERT_FILE}")
 
 
@@ -125,22 +148,31 @@ CONNECT, CONNACK, PUBLISH, PUBACK, SUBSCRIBE, SUBACK, PINGREQ, PINGRESP, DISCONN
 )
 
 
-def read_remaining_length(s):
-    multiplier = 1
+class ProtocolError(Exception):
+    """Malformed or unsupported MQTT control packet."""
+
+
+class SessionClosed(Exception):
+    """Expected termination with a diagnostic reason."""
+
+
+def read_remaining_length(read_one):
     value = 0
+    multiplier = 1
     for _ in range(4):
-        b = s.recv(1)
-        if not b:
-            return None
-        digit = b[0]
+        digit = read_one()[0]
         value += (digit & 0x7F) * multiplier
-        if (digit & 0x80) == 0:
+        if not digit & 0x80:
+            if value > MAX_PACKET_SIZE:
+                raise ProtocolError("packet exceeds maximum size")
             return value
         multiplier *= 128
-    return value
+    raise ProtocolError("malformed remaining length")
 
 
 def encode_remaining_length(length):
+    if not 0 <= length <= MAX_PACKET_SIZE:
+        raise ProtocolError("packet exceeds maximum size")
     out = b""
     while True:
         digit = length & 0x7F
@@ -153,9 +185,35 @@ def encode_remaining_length(length):
     return out
 
 
+def parse_u16(buf, off):
+    if off + 2 > len(buf):
+        raise ProtocolError("truncated integer")
+    return struct.unpack_from(">H", buf, off)[0], off + 2
+
+
+def parse_binary(buf, off):
+    n, off = parse_u16(buf, off)
+    if off + n > len(buf):
+        raise ProtocolError("truncated MQTT field")
+    return buf[off:off + n], off + n
+
+
 def parse_string(buf, off):
-    n = struct.unpack_from(">H", buf, off)[0]
-    return buf[off + 2: off + 2 + n].decode("utf-8", errors="replace"), off + 2 + n
+    raw, off = parse_binary(buf, off)
+    try:
+        value = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProtocolError("invalid UTF-8") from exc
+    if "\x00" in value:
+        raise ProtocolError("invalid MQTT string")
+    return value, off
+
+
+def packet_id(buf, off):
+    value, off = parse_u16(buf, off)
+    if value == 0:
+        raise ProtocolError("zero packet identifier")
+    return value, off
 
 
 def encode_string(s):
@@ -172,39 +230,58 @@ class UpstreamBridge:
         if UPSTREAM_USER:
             self.client.username_pw_set(UPSTREAM_USER, UPSTREAM_PASS)
         self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
-        self.cmd_callbacks = []  # list of fn(topic, payload) called when user injects a cmd
+        self.client.reconnect_delay_set(min_delay=1, max_delay=60)
+        self.cmd_callbacks = []
         self._connect()
 
     def _connect(self):
-        try:
-            self.client.connect(UPSTREAM_HOST, UPSTREAM_PORT, keepalive=60)
-            self.client.loop_start()
-            log(f"upstream MQTT connected to {UPSTREAM_HOST}:{UPSTREAM_PORT}")
-        except Exception as e:
-            log(f"upstream MQTT FAILED: {e}")
+        # The network loop handles both initial connection failures and
+        # subsequent broker restarts without blocking the TLS listener.
+        self.client.connect_async(UPSTREAM_HOST, UPSTREAM_PORT, keepalive=60)
+        self.client.loop_start()
+        log(f"upstream MQTT connecting to {UPSTREAM_HOST}:{UPSTREAM_PORT}")
 
     def _on_connect(self, client, userdata, flags, rc):
         log(f"upstream on_connect rc={rc}")
-        # Subscribe to command-injection topic so HA can publish e.g. aldes/vmc/cmd/changeMode
+        if rc != 0:
+            return
         client.subscribe(f"{PREFIX}/cmd/#")
-        # Publish HA MQTT discovery for the VMC entities
         publish_ha_discovery(client)
 
+    def _on_disconnect(self, client, userdata, rc):
+        log(f"upstream MQTT disconnected rc={rc}")
+
     def _on_message(self, client, userdata, msg):
-        log(f"upstream RX cmd topic={msg.topic} payload={msg.payload!r}")
+        # Never replay a command retained on Mosquitto during a reconnect.
+        if msg.retain:
+            log("upstream retained command ignored")
+            return
         for cb in self.cmd_callbacks:
             try:
                 cb(msg.topic, msg.payload)
             except Exception as e:
-                log(f"cmd callback err: {e}")
+                log(f"cmd callback error: {type(e).__name__}")
 
     def publish(self, subtopic, payload, qos=0, retain=False):
         topic = f"{PREFIX}/{subtopic}"
         try:
-            self.client.publish(topic, payload, qos=qos, retain=retain)
+            if not self.client.is_connected():
+                log(f"upstream offline: publication not forwarded ({subtopic})")
+                return False
+            result = self.client.publish(topic, payload, qos=qos, retain=retain)
+            if result.rc != 0:
+                log(f"upstream publish failed rc={result.rc} ({subtopic})")
+                return False
+            return True
         except Exception as e:
-            log(f"upstream publish err: {e}")
+            log(f"upstream publish error: {type(e).__name__}")
+            return False
+
+    def close(self):
+        self.client.disconnect()
+        self.client.loop_stop()
 
 
 bridge = None
@@ -321,141 +398,326 @@ def publish_ha_discovery(client):
 
 # ---------- per-client MQTT handler ----------
 
-# Track connected box sessions so we can inject commands back to them
-sessions = {}  # client_id -> {sock, lock, subscriptions, last_pkt_id}
+# Only the connection's owner thread reads/writes its SSLSocket. Paho's
+# callback thread queues commands and never shares the TLS I/O directly.
+sessions = {}
+sessions_lock = threading.Lock()
+MEASUREMENT_FIELDS = frozenset({
+    "TmpCu", "HrCu", "TmpBa1", "HrBa1", "TmpBa2", "HrBa2",
+    "CO2", "PwmQai", "PwmReal", "VarHR",
+})
+BOX_EVENTS_TOPIC = f"devices/{DEVICE_ID}/messages/events/"
+
+
+def is_measurement(topic, payload):
+    if topic != BOX_EVENTS_TOPIC:
+        return False
+    try:
+        data = json.loads(payload)
+    except (ValueError, UnicodeError):
+        return False
+    return isinstance(data, dict) and any(
+        key in data and data[key] is not None for key in MEASUREMENT_FIELDS
+    )
+
+
+class Session:
+    def __init__(self, sock, addr):
+        self.sock = sock
+        self.addr = addr
+        self.started = time.monotonic()
+        self.connected_at = None
+        self.last_packet = None
+        self.last_telemetry = None
+        self.keepalive = 0
+        self.client_id = None
+        self.pkt_id = 0
+        self.stop_event = threading.Event()
+        self.stop_reason = None
+        self.stop_lock = threading.Lock()
+        self.commands = queue.Queue(maxsize=MAX_PENDING_COMMANDS)
+
+    def request_stop(self, reason):
+        with self.stop_lock:
+            if not self.stop_event.is_set():
+                self.stop_reason = reason
+                self.stop_event.set()
+
+    def check_deadlines(self, frame_deadline=None):
+        if self.stop_event.is_set():
+            raise SessionClosed(self.stop_reason)
+        now = time.monotonic()
+        if self.connected_at is None:
+            if now - self.started >= CONNECT_TIMEOUT:
+                raise SessionClosed("connect_timeout")
+        else:
+            if (ENFORCE_KEEPALIVE and self.keepalive
+                    and now - self.last_packet >= self.keepalive * 1.5):
+                raise SessionClosed("keepalive_timeout")
+            if TELEMETRY_WATCHDOG:
+                last = self.last_telemetry if self.last_telemetry is not None else self.connected_at
+                if now - last >= TELEMETRY_TIMEOUT:
+                    raise SessionClosed("telemetry_timeout")
+        if frame_deadline is not None and now >= frame_deadline:
+            raise SessionClosed("packet_timeout")
+
+    def read_exact(self, size, frame_deadline=None, idle=False):
+        buf = bytearray()
+        while len(buf) < size:
+            self.check_deadlines(frame_deadline)
+            if idle and not buf and self.client_id:
+                self.drain_commands()
+            try:
+                chunk = self.sock.recv(size - len(buf))
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise SessionClosed("peer_closed" if not buf and idle else "truncated_packet")
+            buf.extend(chunk)
+        self.check_deadlines(frame_deadline)
+        return bytes(buf)
+
+    def read_packet(self):
+        head = self.read_exact(1, idle=True)[0]
+        deadline = time.monotonic() + PACKET_TIMEOUT
+        length = read_remaining_length(lambda: self.read_exact(1, deadline))
+        payload = self.read_exact(length, deadline)
+        self.check_deadlines(deadline)
+        return head >> 4, head & 0xF, payload
+
+    def write(self, packet):
+        self.check_deadlines()
+        self.sock.settimeout(SEND_TIMEOUT)
+        try:
+            self.sock.sendall(packet)
+        except socket.timeout as exc:
+            raise SessionClosed("send_timeout") from exc
+        finally:
+            self.sock.settimeout(POLL_INTERVAL)
+
+    def mark_packet(self):
+        self.last_packet = time.monotonic()
+
+    def queue_command(self, topic, payload, qos):
+        if self.stop_event.is_set():
+            return False
+        if isinstance(payload, str):
+            payload = payload.encode()
+        if qos not in (0, 1) or not topic or "+" in topic or "#" in topic:
+            return False
+        try:
+            if len(topic.encode("utf-8")) > 65535:
+                return False
+            if len(encode_string(topic)) + len(payload) + 2 > MAX_PACKET_SIZE:
+                return False
+            self.commands.put_nowait((time.monotonic(), topic, payload, qos))
+            return True
+        except (queue.Full, UnicodeError, struct.error):
+            return False
+
+    def drain_commands(self):
+        # Limit each pass so inbound MQTT control packets cannot be starved.
+        for _ in range(MAX_PENDING_COMMANDS):
+            self.check_deadlines()
+            try:
+                queued_at, topic, payload, qos = self.commands.get_nowait()
+            except queue.Empty:
+                return
+            if time.monotonic() - queued_at > COMMAND_TTL:
+                log(f"{self.addr} stale queued command dropped")
+                continue
+            body = encode_string(topic)
+            if qos == 1:
+                self.pkt_id = (self.pkt_id % 65535) + 1
+                body += struct.pack(">H", self.pkt_id)
+            body += payload
+            self.write(bytes([0x30 | (qos << 1)]) + encode_remaining_length(len(body)) + body)
+            log(f"inject: sent to {self.client_id} qos={qos} ({len(payload)} bytes)")
+
+    def register(self, cid, keepalive):
+        self.client_id = cid
+        self.connected_at = self.last_packet = time.monotonic()
+        self.keepalive = keepalive
+        with sessions_lock:
+            old = sessions.get(cid)
+            sessions[cid] = self
+        if old is not None and old is not self:
+            old.request_stop("superseded_session")
+
+    def unregister(self):
+        with sessions_lock:
+            if sessions.get(self.client_id) is self:
+                del sessions[self.client_id]
+
+    def close(self):
+        self.request_stop("closed")
+        self.unregister()
+        # A TCP FIN is sufficient to trigger the Box's normal reconnection.
+        # Do not call unwrap(): waiting for a peer TLS close_notify could hang.
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 def send_publish_to_box(client_id, topic, payload, qos=1):
-    """Inject a PUBLISH back to a connected device (QoS 1 with packet id)."""
-    sess = sessions.get(client_id)
+    with sessions_lock:
+        sess = sessions.get(client_id)
     if not sess:
         log(f"inject: client {client_id} not connected")
         return False
-    if isinstance(payload, str):
-        payload = payload.encode()
-    try:
-        with sess["lock"]:
-            body = encode_string(topic)
-            if qos > 0:
-                sess["pkt_id"] = (sess.get("pkt_id", 0) % 65535) + 1
-                body += struct.pack(">H", sess["pkt_id"])
-            body += payload
-            pkt = bytes([0x30 | (qos << 1)]) + encode_remaining_length(len(body)) + body
-            sess["sock"].sendall(pkt)
-        log(f"inject: sent to {client_id} topic={topic} qos={qos} ({len(payload)} bytes)")
-        return True
-    except Exception as e:
-        log(f"inject err: {e}")
+    if not sess.queue_command(topic, payload, qos):
+        log(f"inject: command rejected or queue full for {client_id}")
         return False
+    return True
+
+
+def handle_connect(sess, flags, payload):
+    if flags != 0 or sess.client_id is not None:
+        raise ProtocolError("invalid or duplicate CONNECT")
+    proto, off = parse_string(payload, 0)
+    if off + 4 > len(payload):
+        raise ProtocolError("truncated CONNECT")
+    level, cflags = payload[off:off + 2]
+    off += 2
+    keepalive, off = parse_u16(payload, off)
+    if proto != "MQTT" or level != 4:
+        sess.write(bytes([0x20, 0x02, 0x00, 0x01]))
+        raise SessionClosed("unsupported_protocol")
+    will = bool(cflags & 0x04)
+    will_qos = (cflags >> 3) & 3
+    if cflags & 1 or will_qos == 3 or (not will and (will_qos or cflags & 0x20)):
+        raise ProtocolError("invalid CONNECT flags")
+    if cflags & 0x40 and not cflags & 0x80:
+        raise ProtocolError("invalid credential flags")
+    cid, off = parse_string(payload, off)
+    if will:
+        # Parse but do not implement broker Will delivery in this endpoint.
+        _, off = parse_string(payload, off)
+        _, off = parse_binary(payload, off)
+    if cflags & 0x80:
+        _, off = parse_string(payload, off)
+    if cflags & 0x40:
+        _, off = parse_binary(payload, off)
+    if off != len(payload):
+        raise ProtocolError("invalid CONNECT payload length")
+    if cid != DEVICE_ID:
+        sess.write(bytes([0x20, 0x02, 0x00, 0x02]))
+        raise SessionClosed("unexpected_client_id")
+    sess.register(cid, keepalive)
+    sess.write(bytes([0x20, 0x02, 0x00, 0x00]))
+    limit = keepalive * 1.5 if ENFORCE_KEEPALIVE and keepalive else "disabled"
+    log(f"{sess.addr} CONNECT proto=MQTT level=4 keepalive={keepalive} "
+        f"client_id={cid} timeout={limit}")
+    if bridge:
+        bridge.publish("_meta/connect", cid)
+
+
+def handle_packet(sess, ptype, flags, payload):
+    if ptype == CONNECT:
+        handle_connect(sess, flags, payload)
+        return
+    if not sess.client_id:
+        raise ProtocolError("CONNECT required first")
+    if ptype == PUBLISH:
+        qos = (flags >> 1) & 3
+        if qos not in (0, 1):
+            raise ProtocolError("unsupported PUBLISH QoS")
+        topic, off = parse_string(payload, 0)
+        if not topic or "+" in topic or "#" in topic:
+            raise ProtocolError("invalid PUBLISH topic")
+        pkt_id = None
+        if qos:
+            pkt_id, off = packet_id(payload, off)
+        msg = payload[off:]
+        sess.mark_packet()
+        if is_measurement(topic, msg):
+            sess.last_telemetry = sess.last_packet
+        log(f"{sess.addr} PUBLISH qos={qos} topic={topic} ({len(msg)}b)")
+        # Never log authentication fields; telemetry previews remain local.
+        preview = msg[:300]
+        log(f"{sess.addr}   payload = {preview!r}{'...' if len(msg) > 300 else ''}")
+        if qos == 1:
+            sess.write(bytes([0x40, 0x02]) + struct.pack(">H", pkt_id))
+        if bridge:
+            bridge.publish(f"raw/{topic.replace('$', '_').replace('#', '_')}", msg, retain=True)
+        return
+    if ptype == SUBSCRIBE:
+        if flags != 2:
+            raise ProtocolError("invalid SUBSCRIBE flags")
+        pkt_id, off = packet_id(payload, 0)
+        topics = []
+        while off < len(payload):
+            topic, off = parse_string(payload, off)
+            if not topic or off >= len(payload) or payload[off] > 2:
+                raise ProtocolError("invalid subscription")
+            topics.append((topic, payload[off]))
+            off += 1
+        if not topics:
+            raise ProtocolError("empty subscription")
+        sess.mark_packet()
+        body = struct.pack(">H", pkt_id) + bytes(min(q, 1) for _, q in topics)
+        sess.write(bytes([0x90]) + encode_remaining_length(len(body)) + body)
+        log(f"{sess.addr} SUBSCRIBE pkt_id={pkt_id} topics={len(topics)}")
+        return
+    if ptype == PINGREQ and flags == 0 and not payload:
+        sess.mark_packet()
+        sess.write(bytes([0xD0, 0x00]))
+        if LOG_MQTT_PING:
+            log(f"{sess.addr} PINGREQ -> PINGRESP")
+        return
+    if ptype == PUBACK and flags == 0 and len(payload) == 2:
+        pkt_id, _ = packet_id(payload, 0)
+        sess.mark_packet()
+        log(f"{sess.addr} PUBACK pkt_id={pkt_id}")
+        return
+    if ptype == DISCONNECT and flags == 0 and not payload:
+        sess.mark_packet()
+        raise SessionClosed("client_disconnect")
+    # Unsupported/malformed packets are not considered proof of session health.
+    raise ProtocolError(f"unsupported or malformed control packet type={ptype}")
 
 
 def handle_client(tls_sock, addr):
     log(f"NEW CONNECTION from {addr}")
-    client_id = None
-    sock_lock = threading.Lock()
-    subs = []
+    sess = Session(tls_sock, addr)
+    reason = "peer_closed"
     try:
+        tls_sock.settimeout(POLL_INTERVAL)
         while True:
-            head = tls_sock.recv(1)
-            if not head:
-                break
-            ptype = (head[0] >> 4) & 0xF
-            flags = head[0] & 0xF
-            length = read_remaining_length(tls_sock)
-            if length is None:
-                break
-            payload = b""
-            while len(payload) < length:
-                chunk = tls_sock.recv(length - len(payload))
-                if not chunk:
-                    break
-                payload += chunk
-
-            if ptype == CONNECT:
-                proto, off = parse_string(payload, 0)
-                level = payload[off]; off += 1
-                cflags = payload[off]; off += 1
-                keepalive = struct.unpack_from(">H", payload, off)[0]; off += 2
-                cid, off = parse_string(payload, off)
-                client_id = cid
-                username = pwd = None
-                if cflags & 0x80:
-                    username, off = parse_string(payload, off)
-                if cflags & 0x40:
-                    pwlen = struct.unpack_from(">H", payload, off)[0]
-                    pwd = payload[off+2:off+2+pwlen]
-                    off += 2 + pwlen
-                log(f"{addr} CONNECT proto={proto} level={level} keepalive={keepalive}")
-                log(f"{addr}   client_id = {cid}")
-                log(f"{addr}   username  = {username}")
-                if pwd:
-                    log(f"{addr}   password  = {pwd[:60]!r}{'...' if len(pwd)>60 else ''}")
-                # Register session
-                sessions[cid] = {"sock": tls_sock, "lock": sock_lock, "subs": subs}
-                # Reply CONNACK accepted (session_present=0, return_code=0)
-                tls_sock.sendall(bytes([0x20, 0x02, 0x00, 0x00]))
-                # Bridge metadata
-                if bridge:
-                    bridge.publish(f"_meta/connect", f"{cid} u={username}")
-
-            elif ptype == PUBLISH:
-                qos = (flags >> 1) & 0x3
-                topic, off = parse_string(payload, 0)
-                pkt_id = None
-                if qos > 0:
-                    pkt_id = struct.unpack_from(">H", payload, off)[0]; off += 2
-                msg = payload[off:]
-                preview = msg[:300]
-                log(f"{addr} PUBLISH qos={qos} topic={topic} ({len(msg)}b)")
-                log(f"{addr}   payload = {preview!r}{'...' if len(msg)>300 else ''}")
-                if qos == 1 and pkt_id is not None:
-                    tls_sock.sendall(bytes([0x40, 0x02]) + struct.pack(">H", pkt_id))
-                # Bridge to upstream — retain=true so HA has the last value after reloads
-                if bridge:
-                    bridge.publish(f"raw/{topic.replace('$', '_').replace('#', '_')}", msg, retain=True)
-
-            elif ptype == SUBSCRIBE:
-                pkt_id = struct.unpack_from(">H", payload, 0)[0]
-                off = 2
-                topics = []
-                while off < len(payload):
-                    t, off = parse_string(payload, off)
-                    qos = payload[off]; off += 1
-                    topics.append((t, qos))
-                    subs.append(t)
-                log(f"{addr} SUBSCRIBE pkt_id={pkt_id}")
-                for t, q in topics:
-                    log(f"{addr}   topic = {t!r}  qos={q}")
-                resp = bytes([0x90])
-                body = struct.pack(">H", pkt_id) + bytes([min(q, 1) for _, q in topics])
-                resp += encode_remaining_length(len(body)) + body
-                tls_sock.sendall(resp)
-
-            elif ptype == PINGREQ:
-                tls_sock.sendall(bytes([0xD0, 0x00]))
-
-            elif ptype == PUBACK:
-                log(f"{addr} PUBACK pkt_id={struct.unpack('>H', payload[:2])[0]}")
-
-            elif ptype == DISCONNECT:
-                log(f"{addr} DISCONNECT")
-                break
-            else:
-                log(f"{addr} unknown packet type={ptype} flags={flags} len={length}")
-                if payload:
-                    log(f"{addr}   data = {payload[:60].hex(' ')}")
-    except ssl.SSLError as e:
-        log(f"{addr} TLS error: {e}")
-    except Exception as e:
-        log(f"{addr} error: {type(e).__name__}: {e}")
+            ptype, flags, payload = sess.read_packet()
+            handle_packet(sess, ptype, flags, payload)
+    except SessionClosed as exc:
+        reason = str(exc)
+    except ProtocolError as exc:
+        reason = f"protocol_error: {exc}"
+    except ssl.SSLError as exc:
+        reason = f"tls_error: {type(exc).__name__}"
+    except OSError as exc:
+        reason = f"io_error: {type(exc).__name__}"
+    except Exception as exc:
+        reason = f"unexpected_error: {type(exc).__name__}"
     finally:
-        try:
-            tls_sock.close()
-        except Exception:
-            pass
-        if client_id and client_id in sessions:
-            del sessions[client_id]
-        log(f"{addr} closed (client_id={client_id})")
+        sess.request_stop(reason)
+        sess.close()
+        log(f"{addr} closed (client_id={sess.client_id}, reason={reason})")
+
+
+def serve_client(ctx, client, addr, slots):
+    """Handshake in a bounded worker, never in the accept loop."""
+    try:
+        client.settimeout(TLS_HANDSHAKE_TIMEOUT)
+        tls = ctx.wrap_socket(client, server_side=True)
+        handle_client(tls, addr)
+    except (ssl.SSLError, OSError) as exc:
+        log(f"{addr} TLS handshake failed: {type(exc).__name__}")
+        client.close()
+    finally:
+        slots.release()
 
 
 def _macro_payload(macro):
@@ -514,31 +776,24 @@ def cmd_callback(topic, payload):
                 macro_name = ""
         translated = _macro_payload(macro_name)
         if not translated:
-            log(f"macro '{macro_name}' unknown, dropped")
+            log("unknown macro dropped")
             return
         relative = f"devices/{DEVICE_ID}/messages/devicebound/%24.to=%2Fdevices%2F{DEVICE_ID}%2Fmessages%2FdeviceBound"
         _d = json.loads(translated)
         _d = {"id": int(time.time()) % 100000, "jsonrpc": "2.0", **_d}
         payload = json.dumps(_d, separators=(",", ":")).encode()
-        log(f"envelope -> {payload.decode()}")
-        log(f"macro '{macro_name}' -> {translated}")
+        log("mode macro translated")
 
-    # Send to first connected session (typical: 1 box)
-    if not sessions:
-        log(f"cmd: no active box session, dropped {topic}")
-        return
-    cid = next(iter(sessions.keys()))
-    send_publish_to_box(cid, relative, payload)
+    # Send only to the configured Box. Commands are never replayed after
+    # a disconnect or delivered to an unexpected client's session.
+    send_publish_to_box(DEVICE_ID, relative, payload)
 
 
 def main():
     global bridge
     gen_cert()
-    try:
-        bridge = UpstreamBridge()
-        bridge.cmd_callbacks.append(cmd_callback)
-    except Exception as e:
-        log(f"bridge init failed: {e} (will run without bridge)")
+    bridge = UpstreamBridge()
+    bridge.cmd_callbacks.append(cmd_callback)
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(str(CERT_FILE), str(KEY_FILE))
@@ -555,22 +810,37 @@ def main():
     except ssl.SSLError as e:
         log(f"set_ciphers err: {e}")
 
+    slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((HOST, PORT))
-    sock.listen(8)
-    log(f"fake Azure IoT Hub listening on {HOST}:{PORT} (TLS, CN={SERVER_CN})")
-    log(f"bridging captured PUBLISHes to mqtt://{UPSTREAM_HOST}:{UPSTREAM_PORT} prefix={PREFIX}")
-
-    while True:
-        client, addr = sock.accept()
-        try:
-            tls = ctx.wrap_socket(client, server_side=True)
-            threading.Thread(target=handle_client, args=(tls, addr), daemon=True).start()
-        except ssl.SSLError as e:
-            log(f"{addr} TLS handshake FAILED: {e}")
-            try: client.close()
-            except: pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((HOST, PORT))
+        sock.listen(MAX_CONNECTIONS)
+        log(f"Aldes VMC Local Bridge {VERSION}")
+        log(f"fake Azure IoT Hub listening on {HOST}:{PORT} (TLS, CN={SERVER_CN})")
+        log(f"bridging captured PUBLISHes to mqtt://{UPSTREAM_HOST}:{UPSTREAM_PORT} prefix={PREFIX}")
+        log(f"watchdog: keepalive={ENFORCE_KEEPALIVE} telemetry={TELEMETRY_WATCHDOG} "
+            f"timeout={TELEMETRY_TIMEOUT_MINUTES}min log_ping={LOG_MQTT_PING}")
+        while True:
+            client, addr = sock.accept()
+            if not slots.acquire(blocking=False):
+                log(f"{addr} connection rejected: worker limit")
+                client.close()
+                continue
+            try:
+                threading.Thread(target=serve_client, args=(ctx, client, addr, slots),
+                                 daemon=True).start()
+            except RuntimeError:
+                client.close()
+                slots.release()
+                log(f"{addr} connection worker could not start")
+    finally:
+        sock.close()
+        with sessions_lock:
+            active = list(sessions.values())
+        for sess in active:
+            sess.request_stop("bridge_shutdown")
+        bridge.close()
 
 
 if __name__ == "__main__":
