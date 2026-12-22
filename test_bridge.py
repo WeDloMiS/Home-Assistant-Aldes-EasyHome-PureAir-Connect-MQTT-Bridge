@@ -185,7 +185,7 @@ class Sessions(unittest.TestCase):
     def test_fields_without_ack_logs(self):
         with mock.patch.object(b, "LOG_MQTT_PUBLISH_FIELDS", True):
             client, worker = self.start(tls=True)
-            data = b'{"private-key":"hidden","productid":"hidden","CO2":null,"TmpCu":0}'
+            data = b'{"private-key":"hidden","productid":"001122334455_EASYH","CO2":null,"TmpCu":0}'
             self.publish(client, data)
             self.publish(client, b'{"CO2":null}')
             self.publish(client, b'['*2000)
@@ -406,6 +406,65 @@ class DiagnosticsTests(unittest.TestCase):
         calls = self.bridge.publish.call_args_list
         return json.loads([c.args[1] for c in calls if c.args[0] == "diagnostics/" + topic][-1])
 
+    def test_discovery_field_contract(self):
+        client = mock.Mock()
+        b.publish_ha_discovery(client)
+        configs = [json.loads(c.args[1]) for c in client.publish.call_args_list if c.args[1]]
+        fields = {cfg["state_topic"]: cfg for cfg in configs if "json_attributes_topic" in cfg}
+        self.assertEqual(set(fields), {f"{b.PREFIX}/fields/{key}" for _, _, key, _ in b.SENSORS})
+        for topic, cfg in fields.items():
+            self.assertEqual(cfg["json_attributes_topic"], topic)
+            self.assertIn("received_at", cfg["json_attributes_template"])
+
+    def test_invalid_mode_and_replaced_session(self):
+        for payload in [b"{}", b"null", b"[]", b"invalid", b._macro_payload("override_on").encode()]:
+            self.diag.mode_sent(self.session, payload)
+        self.assertNotIn("mode_command", self.diag.session)
+        new = self.connect()
+        self.diag.mode_sent(new, b._macro_payload("Daily").encode())
+        self.diag.mode_seen(self.session, "V")
+        self.assertEqual(self.diag.session["mode_command"]["status"], "pending")
+
+    def test_partial_and_replay(self):
+        def receive(payload, flags=0):
+            body = b.encode_string(b.BOX_EVENTS_TOPIC) + json.dumps(payload).encode()
+            b.handle_packet(self.session, b.PUBLISH, flags, body)
+        receive({"CO2": 562, "HrCu": None, "TmpCu": "bad", "VarHR": False})
+        receive({"TmpCu": 177})
+        stamp = self.session.last_telemetry
+        receive({"CO2": 650}, 1)
+        b.handle_packet(self.session, b.PUBLISH, 10, b.encode_string(b.BOX_EVENTS_TOPIC) + b'\x00\x01{"CO2":650}')
+        receive({"productid": "other", "CO2": 650})
+        receive({"HrCu": "NaN"})
+        self.assertEqual(self.session.last_telemetry, stamp)
+        calls = self.bridge.publish.call_args_list
+        fields = [c for c in calls if c.args[0].startswith("fields/")]
+        self.assertEqual([c.args[0] for c in fields], ["fields/CO2", "fields/TmpCu"])
+        self.assertTrue(all(c.kwargs["retain"] and json.loads(c.args[1])["received_at"] for c in fields))
+        self.assertEqual(len([c for c in calls if c.args[0].startswith("raw/")]), 6)
+
+    def test_mode_written_then_observed(self):
+        self.session.queue_command("test", b._macro_payload("Boost").encode(), 1)
+        self.assertNotIn("mode_command", self.diag.session)
+        self.session.drain_commands()
+        def mode(value, flags):
+            body = b.encode_string(b.BOX_EVENTS_TOPIC) + json.dumps({"ConVe":value}).encode()
+            b.handle_packet(self.session, b.PUBLISH, flags, body)
+        mode("Y", 1)
+        mode("V", 0)
+        self.assertEqual(self.diag.session["mode_command"]["status"], "pending")
+        mode("Y", 0)
+        self.assertEqual(self.diag.session["mode_command"]["status"], "observed")
+
+    def test_mode_expiration(self):
+        self.diag.mode_sent(self.session, b._macro_payload("Holiday").encode())
+        self.assertEqual(self.diag.session["mode_command"]["target"], "W")
+        self.diag.expire_mode(self.diag.mode_deadline)
+        self.diag.mode_seen(self.session, "W")
+        self.assertEqual(self.diag.session["mode_command"]["status"], "unconfirmed")
+        self.connect()
+        self.assertNotIn("mode_command", self.diag.session)
+
     def test_discovery_and_cleanup(self):
         client = mock.Mock()
         args = (client, b.PREFIX, b.HA_DISCO_PREFIX, b.DEVICE_BLOCK, 60)
@@ -489,7 +548,8 @@ class DiagnosticsTests(unittest.TestCase):
                 session.check_deadlines()
             session.request_stop("keepalive_timeout")
             session.close()
-            read_tcp.assert_called_once_with(session.sock)
+            self.assertEqual(live["tcp"], tcp)
+            self.assertEqual(read_tcp.call_args_list, [mock.call(session.sock)] * 3)
             self.diag.flush(self.bridge)
         row = self.last("statistics")["recent_closures"][0]
         self.assertEqual(row["last_ping_age_s"], 293.385)

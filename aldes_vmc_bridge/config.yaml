@@ -1,5 +1,5 @@
 name: "Aldes VMC Local Bridge (WeDloMiS)"
-version: "1.2.2"
+version: "1.3.0"
 url: https://github.com/WeDloMiS/Home-Assistant-Aldes-EasyHome-PureAir-Connect-MQTT-Bridge
 slug: aldes_vmc_bridge
 description: "Local MQTT/TLS bridge for Aldes EasyHome PureAir Connect with session watchdogs"

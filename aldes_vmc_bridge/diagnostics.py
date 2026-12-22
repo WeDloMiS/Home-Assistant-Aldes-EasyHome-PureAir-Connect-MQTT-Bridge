@@ -93,6 +93,7 @@ def discover(client, prefix, discovery, device, interval, enabled):
                        json_attributes_template=(
                            "{{ dict(ping_count=value_json.get('ping_count'), "
                            "publish_count=value_json.get('publish_count'), "
+                           "mode_command=value_json.get('mode_command'), tcp=value_json.get('tcp'), "
                            "last_ping_at=value_json.get('last_ping_at')) | to_json }}"))
         if field == "disconnections":
             cfg.update(json_attributes_topic=root + topic,
@@ -113,6 +114,7 @@ class Diagnostics:
         self.path, self.interval, self.version, self.log = path, interval, version, log
         self.lock = threading.RLock()
         self.owner = self.down_since = None
+        self.mode_deadline = None
         self.session = {"connected": False, "connected_at": None, "last_packet_at": None,
                         "keepalive_seconds": None}
         self.events = deque(maxlen=64)
@@ -210,6 +212,7 @@ class Diagnostics:
                 self.dirty = True
                 self.pending.add("statistics")
                 event = "reconnected"
+            self.mode_deadline = None
             self.owner = session
             self.session = dict(connected=True, session_id=session.sid, connected_at=now,
                                 last_packet_at=now, last_packet_type="CONNECT",
@@ -218,6 +221,51 @@ class Diagnostics:
                                 keepalive_timeout_seconds=session.keepalive_limit)
             self.events.append(dict(event=event, at=now, session_id=session.sid))
             self.pending.add("session")
+
+    def transport(self, session, tcp):
+        with self.lock:
+            if session is self.owner:
+                self.session["tcp"] = tcp
+                self.pending.add("session")
+
+    def mode_sent(self, session, payload):
+        # Record only the four selectable targets after the worker wrote the frame.
+        try:
+            request = json.loads(payload)
+            mode = request["params"][0]
+            if request["method"] != "changeMode" or not isinstance(mode, str):
+                return
+        except (ValueError, TypeError, IndexError, KeyError, RecursionError):
+            return
+        if mode.startswith("W") and len(mode) == 31 and not mode.startswith("W0001"):
+            mode = "W"
+        if mode not in ("V", "W", "X", "Y"):
+            return
+        with self.lock:
+            if session is self.owner:
+                self.mode_deadline = time.monotonic() + 900
+                self.session["mode_command"] = dict(target=mode, sent_at=utc(), status="pending")
+                self.pending.add("session")
+
+    def expire_mode(self, tick):
+        if self.mode_deadline is not None and tick >= self.mode_deadline:
+            self.session["mode_command"] = dict(self.session["mode_command"], status="unconfirmed")
+            self.mode_deadline = None
+            self.pending.add("session")
+
+    def mode_seen(self, session, mode):
+        with self.lock:
+            if session is not self.owner:
+                return
+            self.expire_mode(time.monotonic())
+            if self.mode_deadline is not None:
+                item = self.session["mode_command"]
+                match = mode == item["target"]
+                self.session["mode_command"] = dict(item, observed=mode, observed_at=utc(),
+                                                    status="observed" if match else "pending")
+                if match:
+                    self.mode_deadline = None
+                self.pending.add("session")
 
     def packet(self, session, kind, measurement):
         with self.lock:
@@ -256,6 +304,7 @@ class Diagnostics:
             if reason in ("keepalive_timeout", "telemetry_timeout"):
                 self.data[reason + "s"] += 1
                 self.data["history"] = (self.data["history"] + [time.time()])[-1024:]
+            self.mode_deadline = None
             self.session = dict(connected=False, connected_at=None, last_packet_at=None,
                                 keepalive_seconds=None)
             closure = dict(at=now, reason=reason, session_id=session.sid,
@@ -274,6 +323,7 @@ class Diagnostics:
         # No disk or MQTT I/O under the worker lock.
         with self.lock:
             tick = time.monotonic()
+            self.expire_mode(tick)
             if tick >= self.next_tick and not self.stopped:
                 self.next_tick = tick + self.interval
                 self.pending.update(("heartbeat", "session", "statistics"))

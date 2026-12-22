@@ -11,6 +11,7 @@ import queue
 import re
 import socket
 import ssl
+import math
 import struct
 import sys
 import threading
@@ -48,7 +49,7 @@ HA_DISCOVERY_PREFIX = os.getenv("HA_DISCOVERY_PREFIX", "homeassistant")
 
 HOST = "0.0.0.0"
 PORT = 8883
-VERSION = "1.2.2"
+VERSION = "1.3.0"
 
 
 def env_bool(name, default):
@@ -384,7 +385,9 @@ def publish_ha_discovery(client):
         cfg = {
             "name": name,
             "unique_id": f"{base_id}_{obj_id}",
-            "state_topic": EVENTS_TOPIC,
+            "state_topic": f"{PREFIX}/fields/{key}",
+            "json_attributes_topic": f"{PREFIX}/fields/{key}",
+            "json_attributes_template": "{{ dict(received_at=value_json.get('received_at')) | to_json }}",
             "value_template": f"{{{{ value_json.{key} | default(none) }}}}",
             "device": DEVICE_BLOCK,
             **extra,
@@ -397,7 +400,7 @@ def publish_ha_discovery(client):
     mode_select_cfg = {
         "name": "Mode",
         "unique_id": f"{base_id}_mode",
-        "state_topic": EVENTS_TOPIC,
+        "state_topic": f"{PREFIX}/fields/ConVe",
         "value_template": "{% set m = {'W':'Holiday','V':'Daily','Y':'Boost','X':'Guest'} %}{{ m.get(value_json.ConVe, 'Unknown') }}",
         "command_topic": f"{PREFIX}/cmd/macro/_select",
         "command_template": "{{ value }}",
@@ -453,7 +456,29 @@ BOX_EVENTS_TOPIC = f"devices/{DEVICE_ID}/messages/events/"
 LOG_FIELDS = frozenset(sensor[2] for sensor in SENSORS) | {"productid", "week_planning"}
 
 
-def inspect_publish(topic, payload):
+def valid_fields(data):
+    """Keep only known usable fields, with the original units and no imputation."""
+    if not isinstance(data, dict) or data.get("productid", DEVICE_ID) != DEVICE_ID:
+        return {}
+    fields = {}
+    for _, _, key, _ in SENSORS:
+        x = data.get(key)
+        if key == "ConVe":
+            if isinstance(x, str) and x in MODES:
+                fields[key] = x
+        elif key.startswith("Vers_") and isinstance(x, str) and x.strip() and len(x) <= 128:
+            fields[key] = x
+        elif isinstance(x, (str, int, float)) and not isinstance(x, bool):
+            try:
+                value = float(x)
+            except (ValueError, OverflowError):
+                continue
+            if math.isfinite(value):
+                fields[key] = value if isinstance(x, str) else x
+    return fields
+
+
+def inspect_publish(topic, payload, fields=None):
     if topic != BOX_EVENTS_TOPIC:
         return False, "other_topic"
     try:
@@ -462,7 +487,10 @@ def inspect_publish(topic, payload):
         return False, "invalid_json"
     if not isinstance(data, dict):
         return False, "non_object"
-    measurement = any(data.get(key) is not None for key in MEASUREMENT_FIELDS)
+    usable = valid_fields(data)
+    if fields is not None:
+        fields.update(usable)
+    measurement = not MEASUREMENT_FIELDS.isdisjoint(usable)
     if not LOG_MQTT_PUBLISH_FIELDS:
         return measurement, ""
     fields = sorted(LOG_FIELDS.intersection(data))
@@ -619,6 +647,8 @@ class Session:
                 self.last_telemetry = self.last_packet
         if self.diag:
             self.diag.packet(self, kind, measurement)
+            if kind == "PINGREQ" or kind == "PUBLISH":
+                self.diag.transport(self, tcp_snapshot(self.sock))
 
     def queue_command(self, topic, payload, qos):
         if self.stop_event.is_set():
@@ -654,6 +684,8 @@ class Session:
                 body += struct.pack(">H", self.pkt_id)
             body += payload
             self.write(bytes([0x30 | (qos << 1)]) + encode_remaining_length(len(body)) + body)
+            if self.diag:
+                self.diag.mode_sent(self, payload)
             log(f"inject: sent to {self.client_id} qos={qos} ({len(payload)} bytes)")
 
     def register(self, cid, keepalive):
@@ -764,7 +796,12 @@ def handle_packet(sess, ptype, flags, payload):
         if qos:
             pkt_id, off = packet_id(payload, off)
         msg = payload[off:]
-        measurement, detail = inspect_publish(topic, msg)
+        fields = {}
+        measurement, detail = inspect_publish(topic, msg, fields)
+        if flags & 9:  # DUP or RETAIN: keep raw traffic, never certify a new observation
+            fields.clear()
+            measurement = False
+        received = diagnostics.utc()
         sess.mark_packet("PUBLISH", measurement, pkt_id, len(msg))
         log(f"[S{sess.sid}] RX PUBLISH qos={qos} bytes={len(msg)}"
             + (f" id={pkt_id} dup={int(bool(flags & 8))}" if LOG_MQTT_PUBACK else "")
@@ -785,6 +822,15 @@ def handle_packet(sess, ptype, flags, payload):
             if LOG_MQTT_PUBACK:
                 log(f"[S{sess.sid}] PUBACK id={pkt_id} write_ok "
                     f"duration_ms={sess.ack_ms}")
+        with sessions_lock:
+            owner = sessions.get(sess.client_id) is sess
+        if owner and fields:
+            if sess.diag and "ConVe" in fields:
+                sess.diag.mode_seen(sess, fields["ConVe"])
+            if bridge:
+                for key, value in fields.items():
+                    bridge.publish(f"fields/{key}", json.dumps({key: value, "received_at": received}),
+                                   retain=True)
         if bridge:
             bridge.publish(f"raw/{topic.replace('$', '_').replace('#', '_')}", msg, retain=True)
         return
